@@ -20,7 +20,7 @@ export function defineChannel(spec) {
   if (!spec || typeof spec !== "object") throw new TypeError("渠道定义无效");
   const {
     id, name, domains = [], matchPageUrl = null,
-    search, episodes, resolve, resolveKind = "api",
+    search, episodes, resolve, danmaku, lookup, resolveKind = "api",
   } = spec;
   if (typeof id !== "string" || !ID_PATTERN.test(id)) throw new Error(`渠道 id 无效: ${String(id)}`);
   if (registry.has(id)) throw new Error(`渠道 id 重复: ${id}`);
@@ -30,7 +30,7 @@ export function defineChannel(spec) {
   const domainList = Object.freeze(
     domains.map((domain) => String(domain).toLowerCase().trim()).filter(Boolean),
   );
-  for (const [capability, handler] of Object.entries({ search, episodes, resolve })) {
+  for (const [capability, handler] of Object.entries({ search, episodes, resolve, danmaku, lookup })) {
     if (handler !== undefined && typeof handler !== "function") {
       throw new Error(`渠道 ${id} 的 ${capability} 必须是函数`);
     }
@@ -41,8 +41,10 @@ export function defineChannel(spec) {
   const hasSearch = typeof search === "function";
   const hasEpisodes = typeof episodes === "function";
   const hasResolve = typeof resolve === "function";
-  if (!hasSearch && !hasEpisodes && !hasResolve) {
-    throw new Error(`渠道 ${id} 至少需要 search、episodes、resolve 之一`);
+  const hasDanmaku = typeof danmaku === "function";
+  const hasLookup = typeof lookup === "function";
+  if (!hasSearch && !hasEpisodes && !hasResolve && !hasDanmaku && !hasLookup) {
+    throw new Error(`渠道 ${id} 至少需要 search、episodes、resolve、danmaku、lookup 之一`);
   }
   if (hasResolve && !matchPageUrl && domainList.length === 0) {
     throw new Error(`渠道 ${id} 提供 resolve 时必须声明 domains 或 matchPageUrl`);
@@ -66,9 +68,13 @@ export function defineChannel(spec) {
     hasSearch,
     hasEpisodes,
     hasResolve,
+    hasDanmaku,
+    hasLookup,
     search: hasSearch ? search : null,
     episodes: hasEpisodes ? episodes : null,
     resolve: hasResolve ? resolve : null,
+    danmaku: hasDanmaku ? danmaku : null,
+    lookup: hasLookup ? lookup : null,
     owns,
   });
   registry.set(id, channel);

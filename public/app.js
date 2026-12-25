@@ -1187,6 +1187,26 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     });
   }
 
+  function danmakuRequestEndpoint(endpoint) {
+    if (!endpoint) return "";
+    try {
+      const url = new URL(endpoint, location.origin);
+      const title = String(currentMedia?.baseTitle || "").trim();
+      if (title && title !== "视频") url.searchParams.set("title", title);
+      const episodes = Array.isArray(currentMedia?.episodes) ? currentMedia.episodes : [];
+      let episode = null;
+      const matched = /第\s*0*(\d+)\s*集/.exec(String(currentMedia?.episodeName || ""));
+      if (matched) episode = Number(matched[1]);
+      else if (episodes.length > 0 && Number.isInteger(currentMedia?.episodeIndex)) episode = currentMedia.episodeIndex + 1;
+      if (Number.isInteger(episode) && episode >= 1 && episode <= 9999) {
+        url.searchParams.set("episode", String(episode));
+      }
+      return `${url.pathname}${url.search}`;
+    } catch {
+      return endpoint;
+    }
+  }
+
   async function loadDanmaku(endpoint) {
     if (!endpoint) return [];
     const response = await fetch(endpoint, {
@@ -1797,7 +1817,7 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       },
       plugins: [
         window.artplayerPluginDanmuku({
-          danmuku: () => loadDanmaku(danmakuEndpoint),
+          danmuku: () => loadDanmaku(danmakuRequestEndpoint(danmakuEndpoint)),
           emitter: false,
           theme: "dark",
           fontSize: preset.danmakuFontSize,

@@ -2,13 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { AppError } from "../src/errors.js";
 import {
+  buildOlevodDanmakuUrl,
   buildOlevodDetailUrl,
   buildOlevodPlayerUrl,
   buildOlevodSearchUrl,
   isOlevodPageUrl,
+  loadOlevodDanmaku,
   loadOlevodEpisodes,
+  loadOlevodLookup,
   mapOlevodEpisodes,
   mapOlevodSearch,
+  normalizeOlevodDanmaku,
   olevodSignature,
   parseOlevodPageUrl,
   pickOlevodPlayUrl,
@@ -370,4 +374,137 @@ test("loadOlevodEpisodes fetches detail once with the signed URL", async () => {
     { name: "第02集", pageUrl: "https://www.olevod.com/player/vod/2-88282-2.html" },
   ]);
   assert.deepEqual(await loadOlevodEpisodes("https://www.example.com/a.html", { fetchJsonFn: async () => { throw new Error("must not fetch"); } }), []);
+});
+
+test("buildOlevodDanmakuUrl builds the signed native danmaku endpoint", () => {
+  assert.equal(
+    buildOlevodDanmakuUrl("88282", 2, 1798173626, "https://api.olelive.com"),
+    "https://api.olelive.com/v1/danmaku/list?episode=2&roomId=88282&roomType=vod&_vv=f8a0c09d83d115f87d511f0e8183b866",
+  );
+  assert.equal(buildOlevodDanmakuUrl("", 1, 1798173626, "https://api.olelive.com"), "");
+  assert.equal(buildOlevodDanmakuUrl("88282", 0, 1798173626, "https://api.olelive.com"), "");
+});
+
+test("normalizeOlevodDanmaku maps native items and sorts by time", () => {
+  const result = normalizeOlevodDanmaku({
+    code: 0,
+    data: {
+      afterTotal: 0,
+      total: 4,
+      list: [
+        { id: 1, content: "ni", color: "#FFFFFF", duration: 587, position: "top", msgType: "text" },
+        { id: 2, content: "底部", color: "#00ff00", duration: 12, position: "bottom", msgType: "text" },
+        { id: 3, content: "普通", color: "not-a-color", duration: 3, position: "right", msgType: "text" },
+        { id: 4, content: "   ", duration: 5, position: "top" },
+        { id: 5, content: "坏时间", duration: "bad", position: "top" },
+      ],
+    },
+  });
+  assert.equal(result.provider, "olevod");
+  assert.equal(result.count, 3);
+  assert.deepEqual(result.items, [
+    { time: 3, mode: 0, color: "#FFFFFF", text: "普通" },
+    { time: 12, mode: 2, color: "#00FF00", text: "底部" },
+    { time: 587, mode: 1, color: "#FFFFFF", text: "ni" },
+  ]);
+
+  assert.deepEqual(normalizeOlevodDanmaku({ code: 0, data: { list: [] } }), {
+    provider: "olevod",
+    count: 0,
+    items: [],
+  });
+  assert.deepEqual(normalizeOlevodDanmaku({ code: 0, data: {} }), {
+    provider: "olevod",
+    count: 0,
+    items: [],
+  });
+  for (const bad of [null, {}, { code: 1 }]) {
+    assert.throws(() => normalizeOlevodDanmaku(bad), (err) => {
+      assert.ok(err instanceof AppError);
+      assert.equal(err.code, "DANMAKU_UPSTREAM_ERROR");
+      return true;
+    });
+  }
+});
+
+test("loadOlevodDanmaku requests the native endpoint and normalizes the result", async () => {
+  const page = "https://www.olevod.com/player/vod/2-88282-2.html";
+  const calls = [];
+  const result = await loadOlevodDanmaku(page, {
+    now: () => 1798173626_000,
+    timeoutMs: 4321,
+    apiBase: "https://api.example.test",
+    fetchJsonFn: async (url, options) => {
+      calls.push({ url, options });
+      return {
+        code: 0,
+        data: {
+          list: [{ id: 1, content: "弹幕", color: "#FFFFFF", duration: 42, position: "top" }],
+        },
+      };
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, buildOlevodDanmakuUrl("88282", 2, 1798173626, "https://api.example.test"));
+  assert.equal(calls[0].options.accept, "application/json");
+  assert.equal(calls[0].options.timeoutMs, 4321);
+  assert.deepEqual(calls[0].options.headers, {
+    referer: "https://www.olevod.com/",
+    origin: "https://www.olevod.com",
+  });
+  assert.deepEqual(result, {
+    provider: "olevod",
+    count: 1,
+    items: [{ time: 42, mode: 1, color: "#FFFFFF", text: "弹幕" }],
+  });
+
+  await assert.rejects(
+    loadOlevodDanmaku(page, {
+      fetchJsonFn: async () => {
+        throw new TypeError("socket failed");
+      },
+    }),
+    (err) => err instanceof AppError && err.code === "DANMAKU_UPSTREAM_ERROR",
+  );
+  assert.deepEqual(
+    await loadOlevodDanmaku("https://www.example.com/video.html", {
+      fetchJsonFn: async () => {
+        throw new Error("must not fetch");
+      },
+    }),
+    { provider: "olevod", count: 0, items: [] },
+  );
+});
+
+test("loadOlevodLookup reads title, year and episode for generic danmaku matching", async () => {
+  const calls = [];
+  const info = await loadOlevodLookup(SAMPLE_PAGE, {
+    now: () => 1798173626_000,
+    timeoutMs: 4321,
+    apiBase: "https://api.example.test",
+    fetchJsonFn: async (url, options) => {
+      calls.push({ url, options });
+      return { code: 0, data: { id: 88282, name: "信号 第二季", year: "2026" } };
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, buildOlevodDetailUrl("88282", 1798173626, "https://api.example.test"));
+  assert.equal(calls[0].options.timeoutMs, 4321);
+  assert.deepEqual(info, { title: "信号 第二季", episode: 1, year: 2026 });
+  assert.equal(
+    await loadOlevodLookup("https://www.example.com/video.html", {
+      fetchJsonFn: async () => {
+        throw new Error("must not fetch");
+      },
+    }),
+    null,
+  );
+  assert.equal(
+    await loadOlevodLookup(SAMPLE_PAGE, {
+      fetchJsonFn: async () => {
+        throw new Error("down");
+      },
+    }),
+    null,
+  );
 });

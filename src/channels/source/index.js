@@ -15,6 +15,8 @@ export {
 export {
   directChannelsForPage,
   directResolverIds,
+  loadPageDanmaku,
   loadPageEpisodes,
+  loadPageLookup,
   searchChannels,
 } from "./service.js";

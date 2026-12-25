@@ -61,6 +61,10 @@ export const config = {
   requestTimeoutMs: intEnv("REQUEST_TIMEOUT_MS", 15000),
   metadataTimeoutMs: intEnv("METADATA_TIMEOUT_MS", 5000),
   danmakuTimeoutMs: intEnv("DANMAKU_TIMEOUT_MS", 10000),
+  // 通用弹幕匹配服务（danmu_api 兼容接口）；为空时不启用，回退渠道原生/dmku。
+  danmakuMatchBaseUrl: (process.env.DANMU_MATCH_BASE_URL || "").replace(/\/+$/, ""),
+  danmakuMatchTimeoutMs: intEnv("DANMU_MATCH_TIMEOUT_MS", 25000),
+  danmakuMaxItems: intEnv("DANMAKU_MAX_ITEMS", 6000),
   streamTimeoutMs: intEnv("STREAM_TIMEOUT_MS", 10000),
   mediaDnsMode: process.env.MEDIA_DNS_MODE || "auto",
   searchTimeoutMs: intEnv("SEARCH_TIMEOUT_MS", 8000),
@@ -107,6 +111,14 @@ for (const [name, value] of [
     new URL(value);
   } catch {
     throw new Error(`${name} must be a valid URL`);
+  }
+}
+
+if (config.danmakuMatchBaseUrl) {
+  try {
+    new URL(config.danmakuMatchBaseUrl);
+  } catch {
+    throw new Error("DANMU_MATCH_BASE_URL must be a valid URL");
   }
 }
 

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { config } from "../config.js";
+import { normalizeColor } from "../danmaku.js";
 import { AppError } from "../errors.js";
 import { fetchJson } from "../http.js";
 
@@ -266,4 +267,87 @@ export async function resolveOlevod(
     type,
     shortLived: false,
   };
+}
+
+
+export async function loadOlevodLookup(pageUrl, ctx = {}) {
+  const parsed = parseOlevodPageUrl(pageUrl);
+  if (!parsed) return null;
+  const detailUrl = buildOlevodDetailUrl(
+    parsed.id,
+    Math.floor((ctx.now || Date.now)() / 1000),
+    ctx.apiBase || config.olevodApiBase,
+  );
+  let payload;
+  try {
+    payload = await (ctx.fetchJsonFn || fetchJson)(detailUrl, {
+      accept: "application/json",
+      timeoutMs: ctx.timeoutMs || config.searchTimeoutMs,
+      headers: { referer: OLEVOD_REFERER, origin: OLEVOD_ORIGIN },
+    });
+  } catch {
+    return null;
+  }
+  if (!payload || typeof payload !== "object" || payload.code !== 0) return null;
+  const title = cleanText(payload?.data?.name);
+  if (!title) return null;
+  const year = Number(payload?.data?.year);
+  return {
+    title,
+    episode: parsed.episode,
+    ...(Number.isInteger(year) && year > 1900 ? { year } : {}),
+  };
+}
+export function buildOlevodDanmakuUrl(id, episode, unixSeconds, apiBase = config.olevodApiBase) {
+  const roomId = positiveInt(id);
+  const ep = positiveInt(episode);
+  if (!roomId || !ep) return "";
+  return `${apiBase}/v1/danmaku/list?episode=${ep}&roomId=${roomId}&roomType=vod&_vv=${olevodSignature(unixSeconds)}`;
+}
+
+export function normalizeOlevodDanmaku(payload) {
+  if (!payload || typeof payload !== "object" || payload.code !== 0) {
+    throw new AppError("DANMAKU_UPSTREAM_ERROR", 502, "弹幕服务返回异常");
+  }
+  const list = Array.isArray(payload?.data?.list) ? payload.data.list : [];
+  const items = [];
+  for (const entry of list) {
+    const time = Number(entry?.duration);
+    const text = typeof entry?.content === "string" ? entry.content.trim() : "";
+    if (!Number.isFinite(time) || time < 0 || !text) continue;
+    const position = typeof entry?.position === "string" ? entry.position.toLowerCase() : "";
+    const mode = position === "top" ? 1 : position === "bottom" ? 2 : 0;
+    items.push({
+      time,
+      mode,
+      color: normalizeColor(entry?.color),
+      text,
+    });
+  }
+  items.sort((left, right) => left.time - right.time);
+  return { provider: "olevod", count: items.length, items };
+}
+
+export async function loadOlevodDanmaku(pageUrl, ctx = {}) {
+  // 原生弹幕为空时仍可由通用匹配层按剧名/集号补齐，此处只返回官方弹幕结果。
+  const parsed = parseOlevodPageUrl(pageUrl);
+  if (!parsed) return { provider: "olevod", count: 0, items: [] };
+  const url = buildOlevodDanmakuUrl(
+    parsed.id,
+    parsed.episode,
+    Math.floor((ctx.now || Date.now)() / 1000),
+    ctx.apiBase || config.olevodApiBase,
+  );
+  let payload;
+  try {
+    payload = await (ctx.fetchJsonFn || fetchJson)(url, {
+      accept: "application/json",
+      timeoutMs: ctx.timeoutMs || config.danmakuTimeoutMs,
+      headers: { referer: OLEVOD_REFERER, origin: OLEVOD_ORIGIN },
+    });
+  } catch (err) {
+    if (err instanceof AppError && err.code === "DANMAKU_UPSTREAM_ERROR") throw err;
+    throw new AppError("DANMAKU_UPSTREAM_ERROR", 502, "弹幕服务暂不可用，请稍后重试", { cause: err });
+  }
+  return normalizeOlevodDanmaku(payload);
 }

@@ -76,6 +76,32 @@ export async function loadPageEpisodes(pageUrl, options = {}) {
   }
 }
 
+export async function loadPageDanmaku(pageUrl, options = {}) {
+  if (typeof pageUrl !== "string" || !pageUrl.trim()) return null;
+  const channels = options.channels || listChannels();
+  const channel = channelForPage(pageUrl, channels);
+  if (!channel || !channel.hasDanmaku || typeof channel.danmaku !== "function") return null;
+  return channel.danmaku(pageUrl, requestContext(options));
+}
+
+export async function loadPageLookup(pageUrl, options = {}) {
+  if (typeof pageUrl !== "string" || !pageUrl.trim()) return null;
+  const channels = options.channels || listChannels();
+  const channel = channelForPage(pageUrl, channels);
+  if (!channel || !channel.hasLookup || typeof channel.lookup !== "function") return null;
+  try {
+    const info = await channel.lookup(pageUrl, requestContext(options));
+    if (!info || typeof info !== "object") return null;
+    const title = typeof info.title === "string" ? info.title.trim() : "";
+    if (!title) return null;
+    const episode = Number.isInteger(Number(info.episode)) && Number(info.episode) > 0 ? Number(info.episode) : null;
+    const year = Number.isInteger(Number(info.year)) && Number(info.year) > 1900 ? Number(info.year) : null;
+    return { title, ...(episode ? { episode } : {}), ...(year ? { year } : {}) };
+  } catch {
+    return null;
+  }
+}
+
 export function directChannelsForPage(pageUrl, options = {}) {
   const channels = options.channels || listChannels();
   return channels.filter(

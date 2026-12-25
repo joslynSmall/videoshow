@@ -1,7 +1,9 @@
 import { defineChannel } from "../contract.js";
 import {
   isOlevodPageUrl,
+  loadOlevodDanmaku,
   loadOlevodEpisodes,
+  loadOlevodLookup,
   resolveOlevod,
   searchOlevod,
 } from "../../../providers/olevod.js";
@@ -14,5 +16,7 @@ export const olevod = defineChannel({
   search: searchOlevod,
   episodes: loadOlevodEpisodes,
   resolve: resolveOlevod,
+  danmaku: loadOlevodDanmaku,
+  lookup: loadOlevodLookup,
   resolveKind: "api",
 });

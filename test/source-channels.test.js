@@ -10,7 +10,9 @@ import {
 import {
   directChannelsForPage,
   directResolverIds,
+  loadPageDanmaku,
   loadPageEpisodes,
+  loadPageLookup,
   searchChannels,
 } from "../src/channels/source/service.js";
 import "../src/channels/source/index.js";
@@ -43,6 +45,7 @@ test("defineChannel validates capabilities and ownership", () => {
   assert.throws(() => defineChannel({ ...good, name: "" }), /缺少名称/);
   assert.throws(() => defineChannel({ id: "test-empty", name: "空", domains: ["test.example"] }), /至少需要/);
   assert.throws(() => defineChannel({ ...good, search: "nope" }), /必须是函数/);
+  assert.throws(() => defineChannel({ ...good, danmaku: "nope" }), /必须是函数/);
   assert.throws(() => defineChannel({ id: "test-resolve", name: "无归属", resolve: async () => ({}) }), /必须声明/);
   assert.throws(() => defineChannel({ ...good, domains: "test.example" }), /domains 必须是数组/);
 
@@ -50,6 +53,8 @@ test("defineChannel validates capabilities and ownership", () => {
   assert.equal(channel.hasSearch, true);
   assert.equal(channel.hasEpisodes, false);
   assert.equal(channel.hasResolve, false);
+  assert.equal(channel.hasDanmaku, false);
+  assert.equal(channel.hasLookup, false);
   assert.equal(channel.resolveKind, "api");
   assert.equal(getChannel("test-valid"), channel);
   assert.equal(channel.owns("https://www.test.example/video/1"), true);
@@ -159,6 +164,8 @@ test("Olevod search and episodes work through the source channel contract", asyn
   assert.equal(olevod.hasSearch, true);
   assert.equal(olevod.hasEpisodes, true);
   assert.equal(olevod.hasResolve, true);
+  assert.equal(olevod.hasDanmaku, true);
+  assert.equal(olevod.hasLookup, true);
   assert.equal(olevod.resolveKind, "api");
 
   const searchCalls = [];
@@ -230,6 +237,40 @@ test("Olevod search and episodes work through the source channel contract", asyn
     { name: "第01集", pageUrl: "https://www.olevod.com/player/vod/2-88282-1.html" },
     { name: "第02集", pageUrl: "https://www.olevod.com/player/vod/2-88282-2.html" },
   ]);
+
+  const danmakuCalls = [];
+  const danmaku = await loadPageDanmaku(OLEVOD_PAGE, {
+    channels: [olevod],
+    now: () => 1798173626_000,
+    timeoutMs: 4321,
+    fetchJsonFn: async (url, options) => {
+      danmakuCalls.push({ url, options });
+      return {
+        code: 0,
+        data: { list: [{ content: "顶部", color: "#FF0000", duration: 15, position: "top" }] },
+      };
+    },
+  });
+  assert.equal(danmakuCalls.length, 1);
+  assert.match(danmakuCalls[0].url, /\/v1\/danmaku\/list\?episode=1&roomId=88282&roomType=vod&_vv=[0-9a-f]{32}$/);
+  assert.equal(danmakuCalls[0].options.timeoutMs, 4321);
+  assert.deepEqual(danmaku, {
+    provider: "olevod",
+    count: 1,
+    items: [{ time: 15, mode: 1, color: "#FF0000", text: "顶部" }],
+  });
+  assert.equal(await loadPageDanmaku("https://www.iqiyi.com/v_1.html", { channels: [olevod] }), null);
+
+  const lookup = await loadPageLookup(OLEVOD_PAGE, {
+    channels: [olevod],
+    now: () => 1798173626_000,
+    fetchJsonFn: async (url) => ({
+      code: 0,
+      data: { id: 88282, name: "信号 第二季", year: "2026" },
+    }),
+  });
+  assert.deepEqual(lookup, { title: "信号 第二季", episode: 1, year: 2026 });
+  assert.equal(await loadPageLookup("https://www.iqiyi.com/v_1.html", { channels: [olevod] }), null);
 });
 
 test("directChannelsForPage and directResolverIds derive from resolve capability", () => {

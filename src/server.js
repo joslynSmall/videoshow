@@ -6,7 +6,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { raceAndSelect } from "./benchmark.js";
 import { config } from "./config.js";
-import { fetchDmkuDanmaku } from "./danmaku.js";
+import { fetchDmkuDanmaku, fetchMatchedDanmaku } from "./danmaku.js";
 import { AppError } from "./errors.js";
 import { log } from "./log.js";
 import { enrichMetadata } from "./metadata.js";
@@ -19,7 +19,9 @@ import {
   directChannelsForPage,
   directResolverIds,
   listChannels,
+  loadPageDanmaku,
   loadPageEpisodes,
+  loadPageLookup,
   searchChannels,
 } from "./channels/source/index.js";
 import { assertPublicMediaUrl, openMedia } from "./media.js";
@@ -256,9 +258,12 @@ export function createServer({
   guardMedia = assertPublicMediaUrl,
   enrich = enrichMetadata,
   fetchDanmaku = fetchDmkuDanmaku,
+  fetchMatchedDanmakuFn = fetchMatchedDanmaku,
   search = searchCatalog,
   searchChannelsFn = searchChannels,
   loadEpisodesFn = loadPageEpisodes,
+  loadPageDanmakuFn = loadPageDanmaku,
+  loadPageLookupFn = loadPageLookup,
   loadTitle = loadCatalogTitle,
   openMediaFn = openMedia,
   race = raceAndSelect,
@@ -756,20 +761,63 @@ export function createServer({
 
   async function handleDanmaku(res, requestUrl) {
     const sourceUrl = normalizeVideoUrl(requestUrl.searchParams.get("url"));
-    const cached = getCached(danmakuCache, sourceUrl);
+    let title = (requestUrl.searchParams.get("title") || "").trim().slice(0, 100);
+    const episodeRaw = (requestUrl.searchParams.get("episode") || "").trim();
+    let episode = /^[1-9]\d{0,3}$/.test(episodeRaw) ? Number(episodeRaw) : null;
+    const yearRaw = (requestUrl.searchParams.get("year") || "").trim();
+    let year = /^(19|20)\d{2}$/.test(yearRaw) ? Number(yearRaw) : null;
+    const cacheKeyFor = () => JSON.stringify([sourceUrl, title, episode, year]);
+
+    let cached = getCached(danmakuCache, cacheKeyFor());
     if (cached) {
       sendJson(res, 200, { ok: true, data: { ...cached.data, cached: true } });
       return;
     }
 
-    const result = await fetchDanmaku(sourceUrl);
+    if (!title || !episode) {
+      const info = await loadPageLookupFn(sourceUrl, {
+        channels: sourceChannels,
+        timeoutMs: config.searchTimeoutMs,
+        now,
+      });
+      if (info) {
+        if (!title && info.title) title = String(info.title).trim().slice(0, 100);
+        if (!episode && Number.isInteger(info.episode)) episode = info.episode;
+        if (!year && Number.isInteger(info.year)) year = info.year;
+      }
+      cached = getCached(danmakuCache, cacheKeyFor());
+      if (cached) {
+        sendJson(res, 200, { ok: true, data: { ...cached.data, cached: true } });
+        return;
+      }
+    }
+
+    let result = null;
+    const matched = title && episode
+      ? await fetchMatchedDanmakuFn({ title, episode, year }, {
+          timeoutMs: config.danmakuMatchTimeoutMs,
+          searchTimeoutMs: config.searchTimeoutMs,
+        })
+      : null;
+    if (matched && matched.count > 0) {
+      result = matched;
+    } else {
+      const channelResult = await loadPageDanmakuFn(sourceUrl, {
+        channels: sourceChannels,
+        timeoutMs: config.danmakuTimeoutMs,
+        now,
+      });
+      if (channelResult) result = channelResult;
+      else result = await fetchDanmaku(sourceUrl);
+    }
+
     const data = {
       provider: result.provider,
       count: result.count,
       items: result.items,
       cached: false,
     };
-    storeCached(danmakuCache, sourceUrl, data, now() + cacheTtlMs);
+    storeCached(danmakuCache, cacheKeyFor(), data, now() + cacheTtlMs);
     sendJson(res, 200, { ok: true, data });
   }
 

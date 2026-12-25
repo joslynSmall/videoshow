@@ -1487,4 +1487,95 @@ test("GET /api/site-search exposes an olevod group and /api/episodes serves its 
   assert.deepEqual(episodesResult.body.data.episodes, episodes);
 });
 
+test("GET /api/danmaku uses the source channel danmaku capability for olevod pages", async (t) => {
+  let dmkuCalls = 0;
+  const calls = [];
+  const { base } = await start(t, {
+    fetchDanmaku: async () => {
+      dmkuCalls += 1;
+      return { provider: "dmku", count: 0, items: [] };
+    },
+    loadPageLookupFn: async () => null,
+    loadPageDanmakuFn: async (pageUrl, options) => {
+      calls.push({ pageUrl, options });
+      return {
+        provider: "olevod",
+        count: 1,
+        items: [{ time: 3, mode: 1, color: "#FFFFFF", text: "弹幕" }],
+      };
+    },
+  });
+  const { response, body } = await getJson(
+    `${base}/api/danmaku?url=${encodeURIComponent(OLEVOD_PAGE)}`,
+  );
+  assert.equal(response.status, 200);
+  assert.equal(body.data.provider, "olevod");
+  assert.equal(body.data.count, 1);
+  assert.equal(body.data.cached, false);
+  assert.equal(dmkuCalls, 0, "有渠道弹幕能力时不应回退 dmku");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].pageUrl, OLEVOD_PAGE);
+  assert.ok(calls[0].options.timeoutMs > 0);
+});
 
+test("GET /api/danmaku prefers title+episode matching and falls back through channel/dmku", async (t) => {
+  let matchedCalls = 0;
+  let dmkuCalls = 0;
+  const { base } = await start(t, {
+    fetchMatchedDanmakuFn: async (info, options) => {
+      matchedCalls += 1;
+      assert.equal(info.title, "新聊斋");
+      assert.equal(info.episode, 1);
+      assert.equal(options.timeoutMs > 0, true);
+      return {
+        provider: "danmu-api",
+        count: 1,
+        items: [{ time: 2, mode: 0, color: "#FFFFFF", text: "匹配弹幕" }],
+      };
+    },
+    fetchDanmaku: async () => {
+      dmkuCalls += 1;
+      return { provider: "dmku", count: 0, items: [] };
+    },
+  });
+  const query = new URLSearchParams({
+    url: "https://www.olevod.com/player/vod/2-88683-1.html",
+    title: "新聊斋",
+    episode: "1",
+  });
+  const { response, body } = await getJson(`${base}/api/danmaku?${query}`);
+  assert.equal(response.status, 200);
+  assert.equal(body.data.provider, "danmu-api");
+  assert.equal(body.data.count, 1);
+  assert.equal(matchedCalls, 1);
+  assert.equal(dmkuCalls, 0, "匹配成功时不再请求 dmku");
+});
+
+test("GET /api/danmaku uses channel lookup to fill title and episode for olevod pages", async (t) => {
+  const lookupCalls = [];
+  const matchedInfo = [];
+  const { base } = await start(t, {
+    loadPageLookupFn: async (pageUrl, options) => {
+      lookupCalls.push({ pageUrl, options });
+      return { title: "新聊斋", episode: 1, year: 2026 };
+    },
+    fetchMatchedDanmakuFn: async (info) => {
+      matchedInfo.push(info);
+      return {
+        provider: "danmu-api",
+        count: 2,
+        items: [{ time: 1, mode: 0, color: "#FFFFFF", text: "a" }],
+      };
+    },
+    fetchDanmaku: async () => {
+      throw new Error("dmku must not be called");
+    },
+  });
+  const { response, body } = await getJson(
+    `${base}/api/danmaku?url=${encodeURIComponent("https://www.olevod.com/player/vod/2-88683-1.html")}`,
+  );
+  assert.equal(response.status, 200);
+  assert.equal(body.data.provider, "danmu-api");
+  assert.equal(lookupCalls.length, 1);
+  assert.deepEqual(matchedInfo, [{ title: "新聊斋", episode: 1, year: 2026 }]);
+});

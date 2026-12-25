@@ -1,6 +1,6 @@
 # videoshow
 
-一个平台中性的视频解析 HTTP 服务。粘贴视频页链接，服务端解析出可播放的 `m3u8` 或 `mp4`，浏览器用 Artplayer 播放；支持从 dmku 获取只读弹幕。没有广告脚本，也不使用上游返回的推广标题。
+一个平台中性的视频解析 HTTP 服务。粘贴视频页链接，服务端解析出可播放的 `m3u8` 或 `mp4`，浏览器用 Artplayer 播放；支持经自部署的 danmu_api sidecar 跨平台匹配只读弹幕（按剧名 + 集号），匹配不到时回退渠道原生弹幕与 dmku。没有广告脚本，也不使用上游返回的推广标题。
 
 ## 功能
 
@@ -16,7 +16,7 @@
 - 选集栏提供“自动下一集”开关，播放结束后续播下一集，偏好保存在浏览器本地
 - 播放器倍速覆盖 `0.5x`–`3.0x`，其中 `1.0x`–`2.0x` 按 `0.1` 递增；弹幕默认字号为 `20`
 - 全集弹层长标题自动换行，避免横向溢出
-- 新增 `GET /api/danmaku?url=...`，代理 dmku、清洗脏数据并按时间排序
+- 通用弹幕匹配：`GET /api/danmaku` 按剧名 + 集号调用自部署的 danmu_api sidecar 跨平台匹配（腾讯、优酷、爱奇艺、芒果、B站、咪咕、人人等），清洗、按时间排序并对超量弹幕均匀采样；匹配不到再回退渠道原生接口与 dmku
 - 可选的爱奇艺元数据适配器：能取到真实标题/封面；其他平台返回 `null`
 - 无广告注入，不加载第三方广告/统计脚本
 - 播放器优先直连源站；浏览器直连失败时，现有 `/api/media` 可有限地中转分片
@@ -60,16 +60,28 @@ https://www.bilibili.com/video/BV1JP41167xK
 服务端用当前 Unix 秒计算 `_vv` 签名请求 `https://api.olelive.com/v1/pub/vod/detail/<id>/true`，取
 `data.urls[]` 中对应 `index` 的 m3u8 地址（接口域名可用 `OLEVOD_API_BASE` 覆盖，默认
 `https://api.olelive.com`）。它返回的是非短时效线路，仍通过服务端清单校验与测速；页面 CDN 的 CORS
-只允许 olevod 源站，浏览器播放时按既有逻辑回退到 `/api/media` 中转。
+只允许 olevod 源站，浏览器播放时按既有逻辑回退到 `/api/media` 中转。弹幕优先走通用匹配（见下）：`/api/danmaku`
+按剧名 + 集号请求 danmu_api；缺少参数时后端通过 Olevod lookup 调 detail 接口自动补全标题、年份与集号。匹配不到或结果为空时，
+再走 Olevod 原生接口 `/api.olelive.com/v1/danmaku/list?episode=<集号>&roomId=<视频id>&roomType=vod`（同一 `_vv` 签名），
+按 `data.list[].duration/content/color/position` 归一化；原生接口返回空集合即作为权威空结果（前端显示“暂无弹幕”），
+不再回退到不支持 Olevod 页面的 dmku。
 
 **来源渠道与线路解析器分层**：`src/channels/source/` 是来源渠道层，用 `defineChannel` 在同一份定义里声明
-id/名称、页面归属（`domains` 或 `matchPageUrl`）以及可选能力 `search` / `episodes` / `resolve`；
-`/api/site-search`、`/api/episodes` 与 `/api/resolve` 的直连来源渠道都从这一个注册表派生。
+id/名称、页面归属（`domains` 或 `matchPageUrl`）以及可选能力 `search` / `episodes` / `resolve` / `danmaku` / `lookup`；
+`/api/site-search`、`/api/episodes`、`/api/resolve` 的直连来源渠道与 `/api/danmaku` 都从这一个注册表派生。
 `src/channels/registry.js`、`src/channels/health.js` 与 `src/providers/` 仍只负责通用线路解析器与健康账本。
 新增来源渠道只需：在 `src/channels/source/impl/<id>.js` 用 `defineChannel` 声明能力，并在
 `src/channels/source/index.js` 加一行 import。具备 search 的渠道自动出现在“视频网站”搜索 tab；具备
 episodes 的渠道自动被 `/api/episodes` 调度；具备 resolve 的渠道只在拥有页面时创建解析器，并自动获得
-健康账本、远程停用/`/api/channels` 状态与路径探测，无需修改 `server.js` 或前端。
+健康账本、远程停用/`/api/channels` 状态与路径探测；具备 lookup 的渠道可从页面 URL 补全剧名/年份/集号供通用弹幕匹配；具备 danmaku 的渠道在通用匹配无结果时自动接管 `/api/danmaku`（有原生能力时不再
+回退 dmku），无需修改 `server.js` 或前端。
+
+**通用弹幕匹配**：配置 `DANMU_MATCH_BASE_URL` 后，`/api/danmaku` 会先按剧名与集号请求 danmu_api 兼容接口
+（`/api/v2/search/episodes` → `/api/v2/comment/<episodeId>?format=json`），候选剧名要求归一化后完全相等（年份相同优先），
+避免“心动的信号 第二季”这类近似标题误配；命中后返回 `provider: "danmu-api"`，单集超过 `DANMAKU_MAX_ITEMS`
+（默认 6000）条时均匀采样。前端播放页会把当前剧名（`baseTitle`）与集号（优先从“第N集”解析，否则用分集序号）
+拼进弹幕请求；Olevod 页面缺少参数时由后端 lookup 自动补全。匹配失败、无候选或结果为空时，依次回退渠道原生接口与 dmku。
+仓库本身保持零运行时依赖，danmu_api 作为独立 sidecar 运行（部署见 [docs/deployment.md](docs/deployment.md)）。
 
 LX、麒麟适配器只读取公开页面中的 `playerConfig.apiToken` 字符串字面量，再请求同站
 `api/resolve.php`；不执行页面脚本、不携带浏览器 Cookie、不缓存或输出令牌，也不跟随接口重定向。
@@ -113,7 +125,7 @@ HOST=0.0.0.0 PORT=3000 npm start
 
 生产地址：https://video.jiongka.dpdns.org（Vercel 备用：https://videoshow-six.vercel.app，仅 HTTP 渠道、无 Chrome）。
 
-部署拓扑、发布/回滚步骤与验证清单见 [docs/deployment.md](docs/deployment.md)。要点：代码只部署到 jd（`/opt/videoshow`，`systemctl restart videoshow`）；公网入口走 jd→hk 的 SSH 反向隧道 + hk nginx，不要用 frp 接 jd；旧域名 `videoshow.jiongka.online` 已随 `jiongka.online` 过期失效。
+部署拓扑、发布/回滚步骤与验证清单见 [docs/deployment.md](docs/deployment.md)。要点：当前主服务部署在 hk（`/opt/videoshow`，`systemctl restart videoshow`），hk nginx 直接反代 `127.0.0.1:3010`；通用弹幕匹配依赖 hk 本机的 danmu-api sidecar（`danmu-api.service`，仅监听 `127.0.0.1:19321`，videoshow 通过 `DANMU_MATCH_BASE_URL` 接入）；jd 旧服务与隧道仅保留作回滚；旧域名 `videoshow.jiongka.online` 已随 `jiongka.online` 过期失效。
 
 ## HTTP API
 
@@ -242,17 +254,17 @@ data: {}
   - 起播失败但清单已读到：对分片域名只记 1 次（证据不足）。
   失败只影响当前观众：不改共享会话的线路排序，也不计入渠道健康账本。
 
-### `GET /api/danmaku?url=<encoded-video-url>`
+### `GET /api/danmaku?url=<encoded-video-url>[&title=...&episode=...&year=...]`
 
 ```bash
-curl -s 'http://127.0.0.1:3000/api/danmaku?url=https%3A%2F%2Fwww.iqiyi.com%2Fv_19rronibdc.html'
+curl -s 'http://127.0.0.1:3000/api/danmaku?url=https%3A%2F%2Fwww.olevod.com%2Fplayer%2Fvod%2F2-88683-1.html&title=%E6%96%B0%E8%81%8A%E6%96%8B&episode=1'
 ```
 
 ```json
 {
   "ok": true,
   "data": {
-    "provider": "dmku",
+    "provider": "danmu-api",
     "count": 1453,
     "cached": false,
     "items": [
@@ -262,9 +274,12 @@ curl -s 'http://127.0.0.1:3000/api/danmaku?url=https%3A%2F%2Fwww.iqiyi.com%2Fv_1
 }
 ```
 
+- 查询参数：`url` 必填；`title`、`episode`（1–9999）、`year`（1900–2099）可选。前端播放页会自动附带 `title` 与 `episode`；`year` 由调用方或来源渠道 `lookup` 提供。缺少 `title` 或 `episode` 时，后端会调用来源渠道的 `lookup` 能力补全（当前 Olevod 支持从 detail 接口取标题、年份、集号；其他渠道没有 lookup 时依赖调用方传入或回退 dmku）。
+- 获取顺序：配置了 `DANMU_MATCH_BASE_URL` 且同时有 `title`、`episode` 时，先走通用匹配（`provider: "danmu-api"`）；无匹配或结果为空时走渠道原生弹幕（如 Olevod，`provider: "olevod"`，即使返回空集合也不再回退）；没有渠道原生能力时才回退 dmku（`provider: "dmku"`）。
 - `mode`：0 滚动、1 顶部、2 底部。
+- 单集超过 `DANMAKU_MAX_ITEMS` 条时均匀采样；缓存键包含 `url` 与 `title`/`episode`/`year`，有效期 `CACHE_TTL_MS`。
 - 无有效弹幕时返回 `200`、`count: 0`、`items: []`；页面显示“本视频暂无弹幕”。
-- dmku 请求失败时返回 `502` 和 `DANMAKU_UPSTREAM_ERROR`；播放不受影响。
+- 通用匹配失败、无候选或结果为空只触发回退，不影响播放；dmku 或渠道原生接口请求失败时返回 `502` 和 `DANMAKU_UPSTREAM_ERROR`。
 
 ### `GET /api/health`
 
@@ -303,7 +318,7 @@ src/server.js            解析会话（src/parse-session.js）：事件日志�
   ├─ src/playlist.js        清单快照改写成绝对地址、线路内容指纹
   ├─ src/metadata.js        可选元数据适配器调度
   └─ GET /api/danmaku
-       └─ src/danmaku.js    dmku → 过滤/排序/映射
+       └─ src/danmaku.js    通用匹配（danmu_api）→ 渠道原生 → dmku，过滤/排序/采样
   ▼
 public/app.js + Artplayer + hls.js + artplayer-plugin-danmuku
   ├─ resolve-stream.js 读取事件流（断线续传），line-book.js 管理线路与失败记账
@@ -335,6 +350,9 @@ public/app.js + Artplayer + hls.js + artplayer-plugin-danmuku
 | `UPSTREAM_AES_IV` | `ArtplayerliUlanG` | 上游播放地址 AES iv，16 字节 |
 | `METADATA_IQIYI_URL` | `https://pcw-api.iqiyi.com/video/video/playervideoinfo` | 可选爱奇艺元数据接口 |
 | `DANMAKU_BASE_URL` | `https://jx.1ljx.com/dan/@lirose_tv/` | dmku 弹幕接口 |
+| `DANMU_MATCH_BASE_URL` | 空 | 通用弹幕匹配 sidecar（danmu_api 兼容接口）根地址；为空时不启用，直接走渠道原生/dmku |
+| `DANMU_MATCH_TIMEOUT_MS` | `25000` | 通用匹配评论请求超时（毫秒）；搜索请求超时取 `min(该值, max(SEARCH_TIMEOUT_MS, 15000))` |
+| `DANMAKU_MAX_ITEMS` | `6000` | 通用匹配单集弹幕条数上限，超出时均匀采样 |
 | `ENABLE_BROWSER_PROVIDER` | `true` | 是否启用无头浏览器提取器；冰豆回退渠道也依赖此开关 |
 | `HTTP_PROVIDER_IDS` | 全部 | 逗号分隔的渠道 ID；未设置时启用全部，空字符串表示全部关闭 |
 | `HTTP_PROVIDER_TIMEOUT_MS` | `12000` | 每个 HTTP 渠道从入口到媒体地址的总超时（毫秒） |
@@ -352,7 +370,7 @@ public/app.js + Artplayer + hls.js + artplayer-plugin-danmuku
 | `BENCHMARK_TIMEOUT_MS` | `3000` | 候选流分片测速超时时间（毫秒） |
 | `REQUEST_TIMEOUT_MS` | `15000` | 上游请求超时 |
 | `METADATA_TIMEOUT_MS` | `5000` | 元数据请求超时 |
-| `DANMAKU_TIMEOUT_MS` | `10000` | 弹幕请求超时 |
+| `DANMAKU_TIMEOUT_MS` | `10000` | 渠道原生弹幕与 dmku 请求超时 |
 | `STREAM_TIMEOUT_MS` | `10000` | 播放地址校验超时 |
 | `MEDIA_DNS_MODE` | `auto` | 服务端媒体 DNS：`auto` 系统解析并在 Fake-IP/私网答案时回退公网 DoH；`public` 强制 DoH；`system` 禁用回退；`auto` 在系统 DNS 直接报错时同样回退。公共 DNS 并行查询阿里、DNSPod、Cloudflare、Google 四个固定 DoH 端点，谁先返回有效答案用谁 |
 | `CACHE_TTL_MS` | `300000` | 解析会话（含清单快照）和弹幕缓存的有效期 |
@@ -401,14 +419,14 @@ videoshow/
 │   ├── channels/
 │   │   ├── registry.js         线路解析器注册表、远程配置与停用/保留 id
 │   │   ├── health.js           线路解析器自然日健康账本
-│   │   └── source/             来源渠道层（search/episodes/resolve 统一契约与注册表）
+│   │   └── source/             来源渠道层（search/episodes/resolve/danmaku/lookup 统一契约与注册表）
 │   │       ├── contract.js     defineChannel、页面归属与注册表
-│   │       ├── service.js      searchChannels / loadPageEpisodes / 直连渠道查询
+│   │       ├── service.js      searchChannels / loadPageEpisodes / loadPageDanmaku / loadPageLookup / 直连渠道查询
 │   │       ├── index.js        按顺序加载所有来源渠道
 │   │       └── impl/           爱奇艺/腾讯/优酷/芒果TV/哔哩哔哩/欧乐影院适配器
 │   ├── providers/
 │   │   ├── http.js             可插拔 HTTP 渠道注册与有界请求
-│   │   ├── olevod.js           欧乐影院搜索、分集、签名与 m3u8 解析
+│   │   ├── olevod.js           欧乐影院搜索、分集、签名、m3u8 解析、弹幕与 lookup
 │   │   ├── player-config.js    LX/麒麟公开页面配置与同站接口适配
 │   │   ├── lx.js               LX 公共入口与播放页解析
 │   │   ├── jiexi789-page.js    789 页面入口链路校验与上游复用
@@ -420,7 +438,7 @@ videoshow/
 │   ├── stream.js               类型识别、播放地址校验、过期时间提取
 │   ├── metadata.js             可选元数据适配器调度
 │   ├── metadata/iqiyi.js       爱奇艺元数据适配器（可选）
-│   ├── danmaku.js              dmku 弹幕获取与标准化
+│   ├── danmaku.js              danmu_api 通用匹配与 dmku 弹幕获取、标准化、采样
 │   ├── http.js                 带超时的 fetch/probe 封装
 │   ├── config.js               环境变量配置
 │   ├── errors.js               统一业务错误
@@ -440,7 +458,7 @@ videoshow/
 
 - 支持格式：`m3u8`、`mp4`；其他格式会返回明确的“不支持该格式”错误。
 - 解析能力依赖上游服务，实际支持站点范围由上游决定；本项目不做平台白名单。
-- 弹幕来源为 dmku；当前对 iQiyi 有数据，对 Bilibili 实测为空。UI 会显示“暂无弹幕”，不影响播放。
+- 弹幕优先来自通用匹配（需配置 `DANMU_MATCH_BASE_URL`），否则回退渠道原生接口与 dmku；能否命中取决于 sidecar 上游覆盖、剧名与集号。没有有效弹幕时 UI 显示“暂无弹幕”，不影响播放。
 - 弹幕为只读，不提供发送/持久化。
 - 爱奇艺元数据是可选适配器；其他平台的 `title`/`cover` 目前为 `null`，不影响解析。
 - 不使用视频代理；m3u8/TS/mp4 由源站 CDN 直接提供。

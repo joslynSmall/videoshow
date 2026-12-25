@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import { fetchText } from "../../http.js";
-import { chromeBin, chromeDataDir, chromeProxyArgs, killChrome, removeChromeDir } from "../../providers/chrome.js";
-import { defineSite } from "../contract.js";
+import { fetchText } from "../../../http.js";
+import { chromeBin, chromeDataDir, chromeProxyArgs, killChrome, removeChromeDir } from "../../../providers/chrome.js";
+import { defineChannel } from "../contract.js";
 import { httpsPage, plainText, uniqueItems } from "./shared.js";
 
 function pageFrom(row) {
@@ -225,7 +225,10 @@ export async function searchMgtv(keyword, options = {}) {
   return searchMgtvPage(keyword, options);
 }
 
-export const mgtv = defineSite("mgtv", {
+export const mgtv = defineChannel({
+  id: "mgtv",
+  name: "芒果TV",
+  domains: ["mgtv.com"],
   search: searchMgtv,
-  loadEpisodes: loadMgtvEpisodes,
+  episodes: loadMgtvEpisodes,
 });

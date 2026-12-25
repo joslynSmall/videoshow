@@ -1,4 +1,4 @@
-import { defineSite } from "../contract.js";
+import { defineChannel } from "../contract.js";
 import { httpsPage, plainText, uniqueItems } from "./shared.js";
 
 function coverPage(raw) {
@@ -176,7 +176,10 @@ export async function searchQq(keyword, options = {}) {
   return mapQqSearch(payload);
 }
 
-export const qq = defineSite("qq", {
+export const qq = defineChannel({
+  id: "qq",
+  name: "腾讯视频",
+  domains: ["v.qq.com"],
   search: searchQq,
-  loadEpisodes: loadQqEpisodes,
+  episodes: loadQqEpisodes,
 });

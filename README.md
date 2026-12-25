@@ -8,7 +8,8 @@
 - 支持 `m3u8` 与 `mp4`，按类型校验播放地址
 - 多源并发解析：线路一通过校验和测速就通过事件流推给浏览器，第一条到达即可起播；卡顿或起播失败时自动换到下一条线路
 - HTTP 解析渠道默认启用：LX、789 页面入口、冰豆、麒麟；LX/麒麟适配播放器配置接口，789 页面入口复用内置上游，冰豆通过无头 Chrome 回退取 MP4
-- 搜索渠道二选一：`API 渠道` 只查聚合接口，`视频网站` 直接查各站搜索；选择保存在浏览器本地
+- 内置 Olevod（欧乐影院）直连渠道：识别 `olevod.com` 播放页并按集解析 m3u8；接口域名可用 `OLEVOD_API_BASE` 覆盖
+- 搜索渠道二选一：`API 渠道` 只查聚合接口，`视频网站` 通过统一的来源渠道层并发查各站搜索（爱奇艺、腾讯视频、优酷、芒果TV、哔哩哔哩、欧乐影院）；选择保存在浏览器本地
 - jx-browser 按媒体后缀识别 `m3u8`/`mp4`，B 站等 MP4 源不会被误当成 HLS 播放清单
 - 短时效线路快照：LX/麒麟的清单地址几秒就过期，服务端在有效期内读取一次并固化成快照，由本站提供给播放器
 - Artplayer + 官方 `artplayer-plugin-danmuku`，支持弹幕显示/隐藏、字号、速度、透明度
@@ -51,6 +52,24 @@ https://www.bilibili.com/video/BV1JP41167xK
 `lx`、`jiexi789-page`、`bingdou`、`qilin`。`HTTP_PROVIDER_TIMEOUT_MS` 默认 12000 毫秒，
 是每个 HTTP 渠道从入口到返回媒体地址的总预算；冰豆的浏览器回退使用独立的 30 秒上限。
 四个入口共用有界 HTTP 请求流程，每次响应不超过 256 KiB。
+
+内置 `olevod` 渠道不受 `HTTP_PROVIDER_IDS` 控制，支持“视频网站”搜索与分集：搜索请求
+`https://api.olelive.com/v1/pub/index/search/<关键词>/vod/0/1/12`（第一页最多 12 条，无分页 UI），
+结果页指向 `https://www.olevod.com/player/vod/<类型>-<视频id>-1.html`；`/api/episodes` 用 detail 接口
+`data.urls[]` 生成全部集的播放页 URL。播放页形如 `/player/vod/<类型>-<视频id>-<集号>.html` 时，
+服务端用当前 Unix 秒计算 `_vv` 签名请求 `https://api.olelive.com/v1/pub/vod/detail/<id>/true`，取
+`data.urls[]` 中对应 `index` 的 m3u8 地址（接口域名可用 `OLEVOD_API_BASE` 覆盖，默认
+`https://api.olelive.com`）。它返回的是非短时效线路，仍通过服务端清单校验与测速；页面 CDN 的 CORS
+只允许 olevod 源站，浏览器播放时按既有逻辑回退到 `/api/media` 中转。
+
+**来源渠道与线路解析器分层**：`src/channels/source/` 是来源渠道层，用 `defineChannel` 在同一份定义里声明
+id/名称、页面归属（`domains` 或 `matchPageUrl`）以及可选能力 `search` / `episodes` / `resolve`；
+`/api/site-search`、`/api/episodes` 与 `/api/resolve` 的直连来源渠道都从这一个注册表派生。
+`src/channels/registry.js`、`src/channels/health.js` 与 `src/providers/` 仍只负责通用线路解析器与健康账本。
+新增来源渠道只需：在 `src/channels/source/impl/<id>.js` 用 `defineChannel` 声明能力，并在
+`src/channels/source/index.js` 加一行 import。具备 search 的渠道自动出现在“视频网站”搜索 tab；具备
+episodes 的渠道自动被 `/api/episodes` 调度；具备 resolve 的渠道只在拥有页面时创建解析器，并自动获得
+健康账本、远程停用/`/api/channels` 状态与路径探测，无需修改 `server.js` 或前端。
 
 LX、麒麟适配器只读取公开页面中的 `playerConfig.apiToken` 字符串字面量，再请求同站
 `api/resolve.php`；不执行页面脚本、不携带浏览器 Cookie、不缓存或输出令牌，也不跟随接口重定向。
@@ -205,9 +224,9 @@ data: {}
 }
 ```
 
-- 同 `id` 的内置渠道可改 `name`、`endpoint`、`parser`、`shortLived`（旧名 `singleUse` 仍被接受）、`fallback`，没写的字段保持原样；新渠道必须有 `endpoint`。
+- 同 `id` 的内置渠道可改 `name`、`endpoint`、`parser`、`shortLived`（旧名 `singleUse` 仍被接受）、`fallback`，没写的字段保持原样；新渠道必须有 `endpoint`。`olevod` 是保留的直连渠道 id，外部配置只能停用或提供显示名称，不能为它设置 `endpoint`（会被忽略，不会创建同名 HTTP 渠道）。
 - `parser` 取值：`lx`、`jiexi789-page`、`bingdou`、`qilin`、`generic`（默认；按页面里的媒体地址或重定向提取）。
-- `enabled: false` 停用渠道，包括 `jiexi789`、`jx-browser`；条目不在配置里则恢复内置行为。
+- `enabled: false` 停用渠道，包括 `jiexi789`、`jx-browser`、`olevod`；条目不在配置里则恢复内置行为。
 - `endpoint` 会被服务端当作请求目标，所以只接受：https、无账号密码、默认端口、非 IP、非内网域名、以 `=` 结尾（用于拼接视频地址）。
   不合法的条目会被单独丢弃并记入日志和 `/api/channels`，不影响其他条目；配置体最大 64KB、最多 32 个渠道。
 
@@ -379,8 +398,17 @@ videoshow/
 │   ├── server.js               HTTP 路由、多源调度、缓存、静态资源
 │   ├── benchmark.js            候选流分片真实测速与竞速排名
 │   ├── provider.js             789jiexi 纯 HTTP 上游取流
+│   ├── channels/
+│   │   ├── registry.js         线路解析器注册表、远程配置与停用/保留 id
+│   │   ├── health.js           线路解析器自然日健康账本
+│   │   └── source/             来源渠道层（search/episodes/resolve 统一契约与注册表）
+│   │       ├── contract.js     defineChannel、页面归属与注册表
+│   │       ├── service.js      searchChannels / loadPageEpisodes / 直连渠道查询
+│   │       ├── index.js        按顺序加载所有来源渠道
+│   │       └── impl/           爱奇艺/腾讯/优酷/芒果TV/哔哩哔哩/欧乐影院适配器
 │   ├── providers/
 │   │   ├── http.js             可插拔 HTTP 渠道注册与有界请求
+│   │   ├── olevod.js           欧乐影院搜索、分集、签名与 m3u8 解析
 │   │   ├── player-config.js    LX/麒麟公开页面配置与同站接口适配
 │   │   ├── lx.js               LX 公共入口与播放页解析
 │   │   ├── jiexi789-page.js    789 页面入口链路校验与上游复用

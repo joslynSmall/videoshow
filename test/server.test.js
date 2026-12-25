@@ -4,6 +4,7 @@ import { AppError } from "../src/errors.js";
 import { HTTP_CHANNELS, resolveHttpChannel } from "../src/providers/http.js";
 import { createChannelHealth } from "../src/channels/health.js";
 import { createChannelRegistry } from "../src/channels/registry.js";
+import { listChannels } from "../src/channels/source/index.js";
 import { createServer } from "../src/server.js";
 import { createSseParser } from "../public/resolve-stream.js";
 
@@ -1098,7 +1099,7 @@ test("unknown API and static paths return 404", async (t) => {
 
 test("GET /api/site-search returns only sites that have pages", async (t) => {
   const { base } = await start(t, {
-    searchSitesFn: async () => [
+    searchChannelsFn: async () => [
       {
         id: "qq",
         name: "腾讯视频",
@@ -1304,3 +1305,186 @@ test("a failed benchmark releases the content key so an identical line gets its 
   assert.deepEqual(result.lines.map((item) => item.provider), ["qilin"]);
   assert.equal(result.diagnostics.filter((item) => item.status === "duplicate").length, 0);
 });
+
+const OLEVOD_PAGE = "https://www.olevod.com/player/vod/2-88282-1.html";
+const OLEVOD_MEDIA = "https://dubo.oulehdtv.tv/ts6/20260701/demo/master.m3u8";
+
+function withOlevodResolve(resolve) {
+  return listChannels().map((channel) => (channel.id === "olevod" ? { ...channel, resolve } : channel));
+}
+
+test("olevod resolver is built only for olevod player pages", async (t) => {
+  const health = createChannelHealth({ timeZone: "UTC" });
+  const registry = createChannelRegistry({ builtins: [], health });
+  const calls = [];
+  const { base } = await start(t, {
+    channelRegistry: registry,
+    resolve: async () => fakeResult({ provider: "primary", playUrl: "https://media.example/primary.m3u8" }),
+    sourceChannels: withOlevodResolve(async (sourceUrl) => {
+      calls.push(sourceUrl);
+      return { sourceUrl, playUrl: OLEVOD_MEDIA, provider: "olevod", type: "m3u8", shortLived: false };
+    }),
+  });
+  const plain = await readResolve(base, SAMPLE);
+  assert.equal(calls.length, 0);
+  assert.equal(plain.lines.some((line) => line.provider === "olevod"), false);
+  assert.equal(plain.diagnostics.some((item) => item.provider === "olevod"), false);
+  assert.equal(health.status("olevod").today.attempts, 0);
+});
+
+test("an olevod player page streams the resolved line and records a health success", async (t) => {
+  const health = createChannelHealth({ timeZone: "UTC" });
+  const registry = createChannelRegistry({ builtins: [], health });
+  const calls = [];
+  const { base } = await start(t, {
+    channelRegistry: registry,
+    resolve: async () => {
+      throw new AppError("PARSE_FAILED", 502, "no upstream");
+    },
+    sourceChannels: withOlevodResolve(async (sourceUrl, options) => {
+      calls.push({ sourceUrl, options });
+      return { sourceUrl, playUrl: OLEVOD_MEDIA, provider: "olevod", type: "m3u8", shortLived: false };
+    }),
+  });
+  const result = await readResolve(base, OLEVOD_PAGE);
+  assert.equal(result.response.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].sourceUrl, OLEVOD_PAGE);
+  assert.ok(calls[0].options.timeoutMs > 0);
+  assert.deepEqual(result.lines.map((line) => line.provider), ["olevod"]);
+  const [line] = result.lines;
+  assert.equal(line.type, "m3u8");
+  assert.equal(line.playUrl, OLEVOD_MEDIA);
+  assert.equal(line.verified, true);
+  assert.equal(line.snapshot, false);
+  assert.equal(line.shortLived, false);
+  assert.equal(health.status("olevod").today.attempts, 1);
+  assert.equal(health.status("olevod").today.successes, 1);
+  const status = await getJson(`${base}/api/channels`);
+  const channel = status.body.data.channels.find((item) => item.id === "olevod");
+  assert.equal(channel.state, "active");
+  assert.equal(channel.today.attempts, 1);
+});
+
+test("olevod upstream failures are recorded and put the resolver in cooldown", async (t) => {
+  const health = createChannelHealth({ timeZone: "UTC" });
+  const registry = createChannelRegistry({ builtins: [], health });
+  let calls = 0;
+  const { base } = await start(t, {
+    channelRegistry: registry,
+    resolve: async () => {
+      throw new AppError("PARSE_FAILED", 502, "no upstream");
+    },
+    sourceChannels: withOlevodResolve(async () => {
+      calls += 1;
+      throw new AppError("UPSTREAM_ERROR", 502, "Olevod 解析服务暂不可用");
+    }),
+  });
+  const first = await readResolve(base, OLEVOD_PAGE);
+  assert.equal(calls, 1);
+  assert.equal(first.lines.length, 0);
+  assert.equal(first.diagnostics.find((item) => item.provider === "olevod").status, "rejected");
+  assert.equal(health.status("olevod").today.attempts, 1);
+  assert.equal(health.status("olevod").today.successes, 0);
+
+  const second = await readResolve(base, OLEVOD_PAGE);
+  assert.equal(calls, 1, "cooldown 跳过上游调用");
+  const last = second.diagnostics.filter((item) => item.provider === "olevod").at(-1);
+  assert.equal(last.status, "cooldown");
+  assert.equal(health.status("olevod").today.attempts, 1, "cooldown 不记入健康账本");
+});
+
+test("an olevod line that fails stream validation is not forwarded", async (t) => {
+  const health = createChannelHealth({ timeZone: "UTC" });
+  const registry = createChannelRegistry({ builtins: [], health });
+  const { base } = await start(t, {
+    channelRegistry: registry,
+    resolve: async () => {
+      throw new AppError("PARSE_FAILED", 502, "no upstream");
+    },
+    sourceChannels: withOlevodResolve(async (sourceUrl) => ({
+      sourceUrl,
+      playUrl: OLEVOD_MEDIA,
+      provider: "olevod",
+      type: "m3u8",
+      shortLived: false,
+    })),
+    validate: async () => {
+      throw new AppError("STREAM_INVALID", 502, "播放清单不可访问");
+    },
+  });
+  const result = await readResolve(base, OLEVOD_PAGE);
+  assert.equal(result.lines.length, 0);
+  assert.equal(result.failed.code, "STREAM_INVALID");
+  const diagnostic = result.diagnostics.find((item) => item.provider === "olevod");
+  assert.equal(diagnostic.status, "rejected");
+  assert.equal(diagnostic.code, "STREAM_INVALID");
+  assert.equal(health.status("olevod").today.attempts, 1);
+  assert.equal(health.status("olevod").today.successes, 0);
+});
+
+test("a remotely disabled olevod channel is not invoked", async (t) => {
+  const registry = createChannelRegistry({ builtins: [] });
+  registry.applyRemote({ channels: [{ id: "olevod", enabled: false }] });
+  let calls = 0;
+  const { base } = await start(t, {
+    channelRegistry: registry,
+    resolve: async () => {
+      throw new AppError("PARSE_FAILED", 502, "no upstream");
+    },
+    sourceChannels: withOlevodResolve(async () => {
+      calls += 1;
+      return { sourceUrl: OLEVOD_PAGE, playUrl: OLEVOD_MEDIA, provider: "olevod", type: "m3u8", shortLived: false };
+    }),
+  });
+  const result = await readResolve(base, OLEVOD_PAGE);
+  assert.equal(calls, 0);
+  assert.equal(result.diagnostics.some((item) => item.provider === "olevod"), false);
+});
+
+test("GET /api/site-search exposes an olevod group and /api/episodes serves its episodes", async (t) => {
+  const episodes = [
+    { name: "第01集", pageUrl: "https://www.olevod.com/player/vod/2-88282-1.html" },
+    { name: "第02集", pageUrl: "https://www.olevod.com/player/vod/2-88282-2.html" },
+  ];
+  const { base } = await start(t, {
+    searchChannelsFn: async () => [
+      {
+        id: "olevod",
+        name: "欧乐影院",
+        items: [{
+          title: "信号 第二季",
+          pageUrl: OLEVOD_PAGE,
+          cover: "https://static.olelive.com/upload/a.jpg",
+          remarks: "更新至第07集",
+          desc: "简介",
+        }],
+      },
+    ],
+    loadEpisodesFn: async (pageUrl) => (pageUrl === OLEVOD_PAGE ? episodes : []),
+  });
+  const searchResult = await getJson(
+    `${base}/api/site-search?kw=${encodeURIComponent("信号 第二季")}`,
+  );
+  assert.equal(searchResult.response.status, 200);
+  assert.deepEqual(searchResult.body.data.sites, [
+    {
+      id: "olevod",
+      name: "欧乐影院",
+      items: [{
+        title: "信号 第二季",
+        pageUrl: OLEVOD_PAGE,
+        cover: "https://static.olelive.com/upload/a.jpg",
+        remarks: "更新至第07集",
+        desc: "简介",
+      }],
+    },
+  ]);
+  const episodesResult = await getJson(
+    `${base}/api/episodes?url=${encodeURIComponent(OLEVOD_PAGE)}`,
+  );
+  assert.equal(episodesResult.response.status, 200);
+  assert.deepEqual(episodesResult.body.data.episodes, episodes);
+});
+
+

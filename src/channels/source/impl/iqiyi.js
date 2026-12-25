@@ -1,4 +1,4 @@
-import { defineSite, siteIdForPage } from "../contract.js";
+import { channelForPage, defineChannel } from "../contract.js";
 import { httpsPage, plainText, uniqueItems } from "./shared.js";
 
 function asHttps(raw) {
@@ -17,7 +17,7 @@ function officialPage(raw) {
   if (url.pathname.endsWith("/redirect.html") || url.pathname.endsWith("/search_redirect.html")) {
     return officialPage(url.searchParams.get("url") || "");
   }
-  return siteIdForPage(pageUrl) ? pageUrl : "";
+  return channelForPage(pageUrl) ? pageUrl : "";
 }
 
 function iqiyiEpisodes(videos) {
@@ -54,7 +54,7 @@ export function mapIqiyiSearch(payload) {
     items.push({
       title,
       pageUrl: episodes[0]?.pageUrl || pageUrl,
-      siteId: siteIdForPage(pageUrl),
+      siteId: channelForPage(pageUrl)?.id || "",
       cover: typeof album?.img === "string" ? album.img : "",
       remarks: [channel, year].filter(Boolean).join(" · "),
       desc: plainText(album?.introduction || album?.brief || ""),
@@ -139,7 +139,10 @@ export async function searchIqiyi(keyword, options = {}) {
   return mapIqiyiSearch(payload);
 }
 
-export const iqiyi = defineSite("qiyi", {
+export const iqiyi = defineChannel({
+  id: "qiyi",
+  name: "爱奇艺",
+  domains: ["iqiyi.com"],
   search: searchIqiyi,
-  loadEpisodes: loadIqiyiEpisodes,
+  episodes: loadIqiyiEpisodes,
 });

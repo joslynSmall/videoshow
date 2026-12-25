@@ -123,6 +123,7 @@ async function readBoundedJson(response) {
 export function createChannelRegistry({
   builtins = [],
   builtinBrowsers = [],
+  reservedIds = [],
   health = null,
   remoteUrl = "",
   refreshMs = 600_000,
@@ -132,6 +133,9 @@ export function createChannelRegistry({
 } = {}) {
   const base = new Map(builtins.map((channel) => [channel.id, channel]));
   const baseBrowsers = new Map(builtinBrowsers.map((channel) => [channel.id, channel]));
+  // 保留 id（例如有直连 resolve 能力的来源渠道）：远程配置只能停用或显示改名，
+  // 不能凭 endpoint 把它们变成同名 HTTP 渠道。
+  const reserved = new Set(reservedIds);
   const savedOverrides = health?.overrides?.() ?? [];
   const initialEntries = savedOverrides.length
     ? parseRemoteChannels(savedOverrides).accepted.filter((item) => !item.deleted)
@@ -158,6 +162,7 @@ export function createChannelRegistry({
         disabled.add(entry.id);
         continue;
       }
+      if (reserved.has(entry.id)) continue;
       const builtinBrowser = baseBrowsers.get(entry.id);
       if (entry.type === "browser" || builtinBrowser) {
         const endpoint = entry.endpoint ?? builtinBrowser?.endpoint;

@@ -15,7 +15,13 @@ import { resolveWithBrowser } from "./providers/jx-browser.js";
 import { resolveBingdouWithBrowser } from "./providers/bingdou-browser.js";
 import { enabledHttpChannels, resolveHttpChannel } from "./providers/http.js";
 import { loadCatalogTitle, searchCatalog } from "./catalog.js";
-import { loadPageEpisodes, searchSites } from "./sites/index.js";
+import {
+  directChannelsForPage,
+  directResolverIds,
+  listChannels,
+  loadPageEpisodes,
+  searchChannels,
+} from "./channels/source/index.js";
 import { assertPublicMediaUrl, openMedia } from "./media.js";
 import { createChannelHealth } from "./channels/health.js";
 import { createChannelRegistry } from "./channels/registry.js";
@@ -245,12 +251,13 @@ export function createServer({
   httpChannels = enabledHttpChannels(config.httpProviderIds),
   resolveHttp = resolveHttpChannel,
   resolveBingdou = config.enableBrowserProvider ? resolveBingdouWithBrowser : null,
+  sourceChannels = listChannels(),
   validate = validateStream,
   guardMedia = assertPublicMediaUrl,
   enrich = enrichMetadata,
   fetchDanmaku = fetchDmkuDanmaku,
   search = searchCatalog,
-  searchSitesFn = searchSites,
+  searchChannelsFn = searchChannels,
   loadEpisodesFn = loadPageEpisodes,
   loadTitle = loadCatalogTitle,
   openMediaFn = openMedia,
@@ -266,7 +273,14 @@ export function createServer({
   const registry = channelRegistry ?? createChannelRegistry({
     builtins: httpChannels,
     builtinBrowsers: builtinBrowserChannels(),
+    reservedIds: directResolverIds({ channels: sourceChannels }),
   });
+  const channelStatusIds = [
+    "jiexi789",
+    "jx-browser",
+    "jx-browser-txnp",
+    ...directResolverIds({ channels: sourceChannels }),
+  ];
   const sessions = createSessionStore({ ttlMs: cacheTtlMs, maxSessions: cacheMaxEntries, now });
   const danmakuCache = new Map();
   const providerCooldowns = new Map();
@@ -322,6 +336,17 @@ export function createServer({
         kind: "browser",
         probe: jxBrowser.probe,
         run: () => resolveBrowser(sourceUrl, config.requestTimeoutMs),
+      });
+    }
+    // 带 resolve 能力的来源渠道只在拥有当前页面时才创建解析器；非归属页面不调用、不记健康账本。
+    for (const channel of directChannelsForPage(sourceUrl, { channels: sourceChannels })) {
+      const entry = admit(channel.id);
+      if (!entry) continue;
+      resolvers.push({
+        id: channel.id,
+        kind: channel.resolveKind || "api",
+        probe: entry.probe,
+        run: () => channel.resolve(sourceUrl, { timeoutMs: config.requestTimeoutMs, now }),
       });
     }
     if (config.enableBrowserProvider && resolveBrowser) {
@@ -772,7 +797,7 @@ export function createServer({
     if (!kw.trim()) {
       throw new AppError("INVALID_KEYWORD", 400, "缺少搜索关键词");
     }
-    const sites = await searchSitesFn(kw.trim());
+    const sites = await searchChannelsFn(kw.trim());
     logger.info("site_search.completed", {
       keyword: kw.trim().slice(0, 80),
       sites: sites.map((site) => site.id).join(","),
@@ -887,7 +912,7 @@ export function createServer({
     if (req.method === "GET") {
       sendJson(res, 200, {
         ok: true,
-        data: registry.status(["jiexi789", "jx-browser", "jx-browser-txnp"]),
+        data: registry.status(channelStatusIds),
       });
       return;
     }
@@ -917,7 +942,7 @@ export function createServer({
         data: {
           accepted: result.accepted,
           rejected: result.rejected,
-          status: registry.status(["jiexi789", "jx-browser", "jx-browser-txnp"]),
+          status: registry.status(channelStatusIds),
         },
       });
       return;
@@ -974,7 +999,7 @@ export function createServer({
           ok: true,
           data: {
             refreshed,
-            status: registry.status(["jiexi789", "jx-browser", "jx-browser-txnp"]),
+            status: registry.status(channelStatusIds),
           },
         });
         return;
@@ -1141,6 +1166,7 @@ export function createProductionRegistry() {
   return createChannelRegistry({
     builtins: enabledHttpChannels(config.httpProviderIds),
     builtinBrowsers: builtinBrowserChannels(),
+    reservedIds: directResolverIds(),
     health,
     remoteUrl: config.channelConfigUrl,
     refreshMs: config.channelConfigRefreshMs,

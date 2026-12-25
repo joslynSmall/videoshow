@@ -17,6 +17,8 @@ export const config = {
   host: process.env.HOST || "127.0.0.1",
   port: intEnv("PORT", 3000),
   upstreamBase: (process.env.UPSTREAM_BASE || "https://api-api.789jiexi.net").replace(/\/+$/, ""),
+  // Olevod 详情接口地址；站点换域名时可用环境变量覆盖。
+  olevodApiBase: (process.env.OLEVOD_API_BASE || "https://api.olelive.com").replace(/\/+$/, ""),
   aesKey: process.env.UPSTREAM_AES_KEY || "ARTPLAYERliUlanG",
   aesIv: process.env.UPSTREAM_AES_IV || "ArtplayerliUlanG",
   metadataIqiyiUrl:
@@ -95,6 +97,7 @@ if (!["system", "public", "auto"].includes(config.mediaDnsMode)) {
 
 for (const [name, value] of [
   ["UPSTREAM_BASE", config.upstreamBase],
+  ["OLEVOD_API_BASE", config.olevodApiBase],
   ["METADATA_IQIYI_URL", config.metadataIqiyiUrl],
   ["DANMAKU_BASE_URL", config.danmakuBaseUrl],
   ["CATALOG_SEARCH_URL", config.catalogSearchUrl],

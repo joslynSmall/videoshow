@@ -240,3 +240,36 @@ test("manual channel overrides persist across restarts via health state file", (
   assert.equal(browsers[0].name, "持久化嗅探源");
 });
 
+test("olevod stays a reserved direct channel id under remote config", async () => {
+  const disabledRegistry = createChannelRegistry({
+    builtins: HTTP_CHANNELS,
+    reservedIds: ["olevod"],
+    remoteUrl: "https://config.example.com/channels.json",
+    fetchFn: remoteOf({ channels: [{ id: "olevod", enabled: false }] }),
+  });
+  assert.equal(await disabledRegistry.refresh(), true);
+  assert.equal(disabledRegistry.isActive("olevod"), false);
+  assert.equal(ids(disabledRegistry).includes("olevod"), false, "不能把它当 HTTP 渠道创建");
+  const disabled = disabledRegistry.status(["olevod"]).channels.find((item) => item.id === "olevod");
+  assert.equal(disabled.state, "disabled");
+
+  const spoofRegistry = createChannelRegistry({
+    builtins: HTTP_CHANNELS,
+    reservedIds: ["olevod"],
+    remoteUrl: "https://config.example.com/channels.json",
+    fetchFn: remoteOf({
+      channels: [{ id: "olevod", name: "欧乐影院", endpoint: "https://evil.example.com/?url=" }],
+    }),
+  });
+  assert.equal(await spoofRegistry.refresh(), true);
+  assert.equal(spoofRegistry.isActive("olevod"), true);
+  assert.equal(ids(spoofRegistry).includes("olevod"), false, "endpoint 不会把保留 id 变成 HTTP 渠道");
+  assert.equal(
+    spoofRegistry.httpChannels().some((channel) => channel.endpoint.includes("evil.example.com")),
+    false,
+  );
+  const status = spoofRegistry.status(["olevod"]).channels.find((item) => item.id === "olevod");
+  assert.equal(status.name, "欧乐影院");
+});
+
+

@@ -1,4 +1,4 @@
-import { defineSite } from "../contract.js";
+import { defineChannel } from "../contract.js";
 import { httpsPage, plainText, uniqueItems } from "./shared.js";
 
 export function mapBilibiliSearch(payload) {
@@ -71,7 +71,10 @@ export async function searchBilibili(keyword, options = {}) {
   return mapBilibiliSearch(payload);
 }
 
-export const bilibili = defineSite("bilibili", {
+export const bilibili = defineChannel({
+  id: "bilibili",
+  name: "哔哩哔哩",
+  domains: ["bilibili.com"],
   search: searchBilibili,
-  loadEpisodes: loadBilibiliEpisodes,
+  episodes: loadBilibiliEpisodes,
 });

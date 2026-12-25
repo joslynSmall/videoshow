@@ -1,5 +1,5 @@
-import { fetchText } from "../../http.js";
-import { defineSite } from "../contract.js";
+import { fetchText } from "../../../http.js";
+import { defineChannel } from "../contract.js";
 import { httpsPage, plainText, uniqueItems } from "./shared.js";
 
 function findShowUrl(node) {
@@ -108,7 +108,10 @@ export async function searchYouku(keyword, options = {}) {
   return mapYoukuSearch(payload);
 }
 
-export const youku = defineSite("youku", {
+export const youku = defineChannel({
+  id: "youku",
+  name: "优酷",
+  domains: ["youku.com"],
   search: searchYouku,
-  loadEpisodes: loadYoukuEpisodes,
+  episodes: loadYoukuEpisodes,
 });

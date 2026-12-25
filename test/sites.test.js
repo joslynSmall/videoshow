@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mapBilibiliSearch } from "../src/sites/impl/bilibili.js";
-import { iqiyiTvId, mapIqiyiAvlist, mapIqiyiSearch } from "../src/sites/impl/iqiyi.js";
-import { mapMgtvPage, mapMgtvSearch } from "../src/sites/impl/mgtv.js";
-import { loadQqEpisodes, mapQqEpisodes, mapQqSearch, qqCoverId } from "../src/sites/impl/qq.js";
-import { mapYoukuEpisodes, youkuShowId } from "../src/sites/impl/youku.js";
-import { mapMgtvEpisodes, mgtvVideoId } from "../src/sites/impl/mgtv.js";
-import { mapBilibiliSeason } from "../src/sites/impl/bilibili.js";
-import { searchSites } from "../src/sites/index.js";
-import { mapYoukuSearch } from "../src/sites/impl/youku.js";
+import { mapBilibiliSearch } from "../src/channels/source/impl/bilibili.js";
+import { iqiyiTvId, mapIqiyiAvlist, mapIqiyiSearch } from "../src/channels/source/impl/iqiyi.js";
+import { mapMgtvPage, mapMgtvSearch } from "../src/channels/source/impl/mgtv.js";
+import { loadQqEpisodes, mapQqEpisodes, mapQqSearch, qqCoverId } from "../src/channels/source/impl/qq.js";
+import { mapYoukuEpisodes, youkuShowId } from "../src/channels/source/impl/youku.js";
+import { mapMgtvEpisodes, mgtvVideoId } from "../src/channels/source/impl/mgtv.js";
+import { mapBilibiliSeason } from "../src/channels/source/impl/bilibili.js";
+import { searchChannels } from "../src/channels/source/index.js";
+import { mapYoukuSearch } from "../src/channels/source/impl/youku.js";
 
 test("mapIqiyiSearch keeps album pages and drops short clips", () => {
   const items = mapIqiyiSearch({
@@ -276,7 +276,7 @@ test("mapMgtvPage reads show cards and keeps one page per title", () => {
 });
 
 test("searchSites files a Mango page found by iQiyi under the Mango tab", async () => {
-  const sites = await searchSites("去有风的地方", {
+  const sites = await searchChannels("去有风的地方", {
     fetchTextFn: async () => "",
     renderPage: async () => "",
     fetchJsonFn: async (url) => {
@@ -297,7 +297,7 @@ test("searchSites files a Mango page found by iQiyi under the Mango tab", async 
 });
 
 test("searchSites omits sites that return nothing", async () => {
-  const sites = await searchSites("熊出没", {
+  const sites = await searchChannels("熊出没", {
     fetchTextFn: async () => "",
     renderPage: async () => "",
     fetchJsonFn: async (url) => {

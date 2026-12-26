@@ -7,7 +7,7 @@
 - 接受任意 `http(s)` 视频页链接，不做平台域名白名单
 - 支持 `m3u8` 与 `mp4`，按类型校验播放地址
 - 多源并发解析：线路一通过校验和测速就通过事件流推给浏览器，第一条到达即可起播；卡顿或起播失败时自动换到下一条线路
-- HTTP 解析渠道默认启用：LX、789 页面入口、冰豆、麒麟；LX/麒麟适配播放器配置接口，789 页面入口复用内置上游，冰豆通过无头 Chrome 回退取 MP4
+- HTTP 解析渠道默认启用：LX、麒麟；均为公开播放器配置接口适配
 - 内置 Olevod（欧乐影院）直连渠道：识别 `olevod.com` 播放页并按集解析 m3u8；接口域名可用 `OLEVOD_API_BASE` 覆盖
 - 搜索渠道二选一（默认`视频网站`）：`API 渠道` 只查聚合接口，`视频网站` 通过统一的来源渠道层并发查各站搜索（爱奇艺、腾讯视频、优酷、芒果TV、哔哩哔哩、欧乐影院）；选择保存在浏览器本地
 - jx-browser 按媒体后缀识别 `m3u8`/`mp4`，B 站等 MP4 源不会被误当成 HLS 播放清单
@@ -38,20 +38,15 @@ https://www.iqiyi.com/v_19rronibdc.html
 https://www.bilibili.com/video/BV1JP41167xK
 ```
 
-内置 `jiexi789` 与四个 HTTP 渠道默认启用，无需额外配置。使用腾讯视频样例地址
+内置 `jiexi789` 与两个 HTTP 渠道（LX、麒麟）默认启用，无需额外配置。使用腾讯视频样例地址
 `https://v.qq.com/x/cover/mzc0020098xcllx/e4102s0t1jg.html` 实测：
 
 - LX、麒麟可取得 HLS 地址，属于短时效线路：服务端立即读取清单并做成快照（见下），分片仍由浏览器直连。
-- 789 页面入口最终指向与内置 `jiexi789` 相同的上游；两者返回相同媒体地址时按 URL 去重。
-- 冰豆入口进入 `jiexi.bot.cd/jx/` 的 WASM 播放器；无头 Chrome 执行页面后取得 ByteDance CDN 的
-  直接 MP4（1920×1080，`video/mp4`，Range 206），作为回退渠道。最终页面标题可能显示“404”，
-  但播放器实际可用；该渠道需要 `ENABLE_BROWSER_PROVIDER` 和可用的 Chrome。
-- 冰豆是回退渠道：只有其他渠道都没有可用候选时才会启动无头 Chrome，避免每次解析都拉起浏览器。
+- `jiexi789` 走内置 789 上游；与 HTTP 渠道返回相同媒体地址时按 URL 去重。
 
 `HTTP_PROVIDER_IDS` 未设置时启用全部渠道；显式设置为空字符串可全部关闭；也可以逗号分隔选择
-`lx`、`jiexi789-page`、`bingdou`、`qilin`。`HTTP_PROVIDER_TIMEOUT_MS` 默认 12000 毫秒，
-是每个 HTTP 渠道从入口到返回媒体地址的总预算；冰豆的浏览器回退使用独立的 30 秒上限。
-四个入口共用有界 HTTP 请求流程，每次响应不超过 256 KiB。
+`lx`、`qilin`。`HTTP_PROVIDER_TIMEOUT_MS` 默认 12000 毫秒，
+是每个 HTTP 渠道从入口到返回媒体地址的总预算。两个入口共用有界 HTTP 请求流程，每次响应不超过 256 KiB。
 
 内置 `olevod` 渠道不受 `HTTP_PROVIDER_IDS` 控制，支持“视频网站”搜索与分集：搜索请求
 `https://api.olelive.com/v1/pub/index/search/<关键词>/vod/0/1/12`（第一页最多 12 条，无分页 UI），
@@ -84,14 +79,13 @@ episodes 的渠道自动被 `/api/episodes` 调度；具备 resolve 的渠道只
 
 LX、麒麟适配器只读取公开页面中的 `playerConfig.apiToken` 字符串字面量，再请求同站
 `api/resolve.php`；不执行页面脚本、不携带浏览器 Cookie、不缓存或输出令牌，也不跟随接口重定向。
-789 页面入口只跟随 `*.789jiexi.com` / `*.789jiexi.net` 的 iframe 链路，并复用内置上游取流逻辑。
 第三方响应格式可能变化。
 
 LX/麒麟的清单地址是**短时效**的：实测可以反复读取，但生成约 6～8 秒后就 404（分片地址则能活到几分钟之后）。
 而解析本身要几秒到十几秒，如果把清单地址原样交给浏览器，线路到手时已经是死的。因此服务端在解析到地址后
 **立刻读一次清单**，把它改写成绝对地址并存为**清单快照**，快照线路的 `playUrl` 指向本站的
 `/api/snapshot`；之后它和其他线路一样做流校验、测速和排序。快照只存在进程内存里，随解析会话（`CACHE_TTL_MS`）一起过期。
-冰豆返回的是直接 MP4，没有清单可取，只能作为未经服务端校验的线路（`verified: false`）交给浏览器首次读取。
+直出 MP4 而不是清单的短时效线路没有清单可取，只能作为未经服务端校验的线路（`verified: false`）交给浏览器首次读取。
 
 本机系统 DNS 将部分媒体域名解析为 `198.18.x.x`（Fake-IP）。`MEDIA_DNS_MODE` 默认 `auto`：
 先使用系统解析；若答案包含私网或 Fake-IP，再通过固定 Google DoH 查询公网 IPv4，检查全部答案后
@@ -236,7 +230,7 @@ data: {}
 ```
 
 - 同 `id` 的内置渠道可改 `name`、`endpoint`、`parser`、`shortLived`（旧名 `singleUse` 仍被接受）、`fallback`，没写的字段保持原样；新渠道必须有 `endpoint`。`olevod` 是保留的直连渠道 id，外部配置只能停用或提供显示名称，不能为它设置 `endpoint`（会被忽略，不会创建同名 HTTP 渠道）。
-- `parser` 取值：`lx`、`jiexi789-page`、`bingdou`、`qilin`、`generic`（默认；按页面里的媒体地址或重定向提取）。
+- `parser` 取值：`lx`、`qilin`、`generic`（默认；按页面里的媒体地址或重定向提取）。
 - `enabled: false` 停用渠道，包括 `jiexi789`、`jx-browser`、`olevod`；条目不在配置里则恢复内置行为。
 - `endpoint` 会被服务端当作请求目标，所以只接受：https、无账号密码、默认端口、非 IP、非内网域名、以 `=` 结尾（用于拼接视频地址）。
   不合法的条目会被单独丢弃并记入日志和 `/api/channels`，不影响其他条目；配置体最大 64KB、最多 32 个渠道。
@@ -308,9 +302,8 @@ src/server.js            解析会话（src/parse-session.js）：事件日志�
   ├─ 并发提取候选流：
   │    ├─ src/provider.js           (789jiexi 纯 HTTP 上游)
   │    ├─ src/providers/jx-browser.js (无头 Chrome 自动化提取腾讯/官方 CDN)
-  │    └─ src/providers/http.js + player-config.js + lx.js + jiexi789-page.js
-  │       + bingdou.js + bingdou-browser.js
-  │         (HTTP 入口、LX/麒麟播放器配置适配、789 页面链路、冰豆浏览器回退)
+  │    └─ src/providers/http.js + player-config.js + lx.js
+  │         (HTTP 入口、LX/麒麟播放器配置适配)
   ├─ src/media-network.js   公网 DNS、地址固定、超时与取消
   ├─ src/benchmark.js       并发测试分片真实吞吐 (KB/s) 与 TTFB，自动择优
   ├─ src/stream.js          按 type 校验：m3u8 查 #EXTM3U；mp4 用 HEAD/Range
@@ -352,7 +345,7 @@ public/app.js + Artplayer + hls.js + artplayer-plugin-danmuku
 | `DANMU_MATCH_BASE_URL` | 空 | 通用弹幕匹配 sidecar（danmu_api 兼容接口）根地址；为空时不启用，直接走渠道原生/dmku |
 | `DANMU_MATCH_TIMEOUT_MS` | `25000` | 通用匹配评论请求超时（毫秒）；搜索请求超时取 `min(该值, max(SEARCH_TIMEOUT_MS, 15000))` |
 | `DANMAKU_MAX_ITEMS` | `6000` | 通用匹配单集弹幕条数上限，超出时均匀采样 |
-| `ENABLE_BROWSER_PROVIDER` | `true` | 是否启用无头浏览器提取器；冰豆回退渠道也依赖此开关 |
+| `ENABLE_BROWSER_PROVIDER` | `true` | 是否启用无头浏览器提取器（jx-browser 与 txnp 备用入口） |
 | `HTTP_PROVIDER_IDS` | 全部 | 逗号分隔的渠道 ID；未设置时启用全部，空字符串表示全部关闭 |
 | `HTTP_PROVIDER_TIMEOUT_MS` | `12000` | 每个 HTTP 渠道从入口到媒体地址的总超时（毫秒） |
 | `PARSE_REFRESH_MIN_MS` | `15000` | 同一个解析会话两轮解析之间的最小间隔：线路用完的观众请求追加一轮时，间隔内不会再跑一轮，避免上游被连续打满 |
@@ -389,7 +382,7 @@ PORT=8080 DANMAKU_BASE_URL='https://your-dmku.example/' npm start
 npm test
 ```
 
-覆盖 LX/麒麟播放器配置提取、同站接口、令牌脱敏、789 页面链路校验、冰豆浏览器回退与懒执行、
+覆盖 LX/麒麟播放器配置提取、同站接口、令牌脱敏、
 清单快照、解析会话（共享/回放/追加/限流/断线续传）、线路簿的失败分级、媒体校验与测速失败隔离，以及系统 DNS/Fake-IP 自动回退和公网 DNS 的
 TTL/大小约束、私网拒绝、连接固定、重定向、压缩、连接取消和缺失响应长度。
 离线测试通过不等于上游可持续播放。
@@ -428,9 +421,6 @@ videoshow/
 │   │   ├── olevod.js           欧乐影院搜索、分集、签名、m3u8 解析、弹幕与 lookup
 │   │   ├── player-config.js    LX/麒麟公开页面配置与同站接口适配
 │   │   ├── lx.js               LX 公共入口与播放页解析
-│   │   ├── jiexi789-page.js    789 页面入口链路校验与上游复用
-│   │   ├── bingdou.js          冰豆入口校验与浏览器取流调度
-│   │   ├── bingdou-browser.js  冰豆 WASM 播放器的无头 Chrome 取流
 │   │   ├── qilin.js            麒麟适配兼容导出
 │   │   └── jx-browser.js       无头 Chrome 官方 CDN 高速流提取器
 │   ├── media-network.js        可选公网 DNS 与固定地址的媒体传输

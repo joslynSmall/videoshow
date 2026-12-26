@@ -33,6 +33,28 @@ export function absolutizePlaylist(text, baseUrl) {
     .join(eol);
 }
 
+// 原生 HLS 播放器（无 MSE 的 WebView/浏览器）无法经过前端 MediaLoader 改写请求，
+// 由服务端把子清单、分片和 KEY/MAP URI 全部包一层 /api/media 代理，避免大陆直连被 403。
+export function proxyPlaylist(text, baseUrl = "") {
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const wrap = (uri) => {
+    const raw = String(uri || "").trim();
+    const abs = baseUrl ? absolute(raw, baseUrl) : raw;
+    if (!/^https?:\/\//i.test(abs)) return uri;
+    return `/api/media?url=${encodeURIComponent(abs)}&proxy=1`;
+  };
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      if (!line.trim()) return line;
+      if (line.trim().startsWith("#")) {
+        return line.replace(URI_ATTRIBUTE, (_match, uri) => `URI="${wrap(uri)}"`);
+      }
+      return wrap(line);
+    })
+    .join(eol);
+}
+
 export function segmentUrls(text, baseUrl) {
   return text
     .split(/\r?\n/)

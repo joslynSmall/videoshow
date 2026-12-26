@@ -1,8 +1,5 @@
 import { AppError } from "../errors.js";
 import { USER_AGENT } from "../http.js";
-import { resolveJiexiUpstream } from "../provider.js";
-import { resolveBingdouResponse } from "./bingdou.js";
-import { resolveJiexi789PageResponse } from "./jiexi789-page.js";
 import { resolveLxResponse } from "./lx.js";
 import { resolvePlayerConfigResponse } from "./player-config.js";
 
@@ -11,16 +8,6 @@ export const HTTP_CHANNELS = Object.freeze([
     id: "lx", name: "LX解析", endpoint: "https://jx.lxyy.club/index.php?url=",
     resolveResponse: resolveLxResponse,
     shortLived: true,
-  },
-  {
-    id: "jiexi789-page", name: "789解析", endpoint: "https://jiexi.789jiexi.com/?url=",
-    resolveResponse: resolveJiexi789PageResponse,
-  },
-  {
-    id: "bingdou", name: "冰豆解析", endpoint: "https://bd.jx.cn/?url=",
-    resolveResponse: resolveBingdouResponse,
-    shortLived: true,
-    fallback: true,
   },
   {
     id: "qilin", name: "麒麟解析", endpoint: "https://free.maccms.xyz/?url=",
@@ -32,8 +19,6 @@ export const HTTP_CHANNELS = Object.freeze([
 // 可由外部配置引用的解析器。generic 没有专用解析函数，按页面里的媒体地址或重定向地址提取。
 export const HTTP_PARSERS = Object.freeze({
   lx: resolveLxResponse,
-  "jiexi789-page": resolveJiexi789PageResponse,
-  bingdou: resolveBingdouResponse,
   qilin: resolvePlayerConfigResponse,
   generic: null,
 });
@@ -203,9 +188,6 @@ export async function resolveHttpChannel(channel, sourceUrl, options = {}) {
         request,
         pageUrl,
         sourceUrl,
-        resolveUpstream: options.resolveUpstream ||
-          ((url, { timeoutMs } = {}) => resolveJiexiUpstream(url, { timeoutMs })),
-        resolveBrowserPage: options.resolveBrowserPage,
         remainingMs: () => Math.max(0, deadline - performance.now()),
       })
     : { playUrl: mediaUrl(response?.redirectUrl) || extractHttpPlayUrl(response?.text), type: "" };

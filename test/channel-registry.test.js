@@ -71,8 +71,11 @@ test("without a remote config the registry serves the built-in channels", () => 
 });
 
 test("remote config overrides addresses, adds channels and disables others", async () => {
+  const keep = createHttpChannel({
+    id: "keep", name: "保持原样", endpoint: "https://keep.example.com/?url=", shortLived: true,
+  });
   const registry = createChannelRegistry({
-    builtins: HTTP_CHANNELS,
+    builtins: [...HTTP_CHANNELS, keep],
     remoteUrl: "https://config.example.com/channels.json",
     fetchFn: remoteOf({
       channels: [
@@ -91,7 +94,7 @@ test("remote config overrides addresses, adds channels and disables others", asy
   assert.equal(byId.extra.name, "新增渠道");
   assert.equal(byId.extra.parser, "generic");
   assert.equal(byId.qilin, undefined);
-  assert.equal(byId.bingdou.endpoint, HTTP_CHANNELS.find((item) => item.id === "bingdou").endpoint, "未提到的保持原样");
+  assert.equal(byId.keep.endpoint, keep.endpoint, "未提到的保持原样");
   assert.equal(registry.isActive("jx-browser"), false, "没有地址的内置渠道也能被外部配置停用");
   assert.equal(registry.isActive("jiexi789"), true);
   assert.equal(registry.status().channels.find((item) => item.id === "qilin").state, "disabled");

@@ -1,6 +1,41 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createStallMonitor, STALL_DEFAULTS } from "../public/stall-monitor.js";
+import { createStallMonitor, needsBackupSegment, STALL_DEFAULTS } from "../public/stall-monitor.js";
+
+test("移动端分片未下载完且缓冲不足时才启动备用请求，忽略暂停、拖动和将完成的请求", () => {
+  const video = {
+    currentTime: 69.77, playbackRate: 1, readyState: 2,
+    buffered: { length: 2, start: (i) => [60, 160][i], end: (i) => [70, 190][i] },
+  };
+  const stats = { loaded: 400, total: 1000 };
+  assert.equal(needsBackupSegment(video, stats, 10, 1400), false);
+  assert.equal(needsBackupSegment(video, stats, 10, 1500), true);
+  assert.equal(needsBackupSegment({ ...video, currentTime: 68 }, { loaded: 800, total: 1000 }, 10, 1500), false);
+  assert.equal(needsBackupSegment({ ...video, currentTime: 66 }, stats, 10, 4900), false);
+  assert.equal(needsBackupSegment(video, stats, 10, 5000), true);
+  assert.equal(needsBackupSegment({ ...video, paused: true, readyState: 0 }, stats, 10, 5000), true);
+  for (const patch of [{ currentTime: 61 }, { paused: true }, { seeking: true }, { ended: true }]) {
+    assert.equal(needsBackupSegment({ ...video, ...patch }, stats, 10, 5000), false);
+  }
+  assert.equal(needsBackupSegment(video, { ...stats, loaded: 990 }, 10, 5000), false);
+  assert.equal(needsBackupSegment(video, { ...stats, loaded: 990 }, 10, 10000), true);
+});
+
+test("跳转到未缓冲位置时，即使 seeking 尚未结束也可补下载当前目标段", () => {
+  const video = {
+    currentTime: 1201.44, playbackRate: 1, readyState: 1, seeking: true, paused: false,
+    buffered: { length: 1, start: () => 0.12, end: () => 10 },
+  };
+  const stats = { loaded: 50000, total: 2909112 };
+  assert.equal(needsBackupSegment(video, stats, 10, 1400, 1200), false);
+  assert.equal(needsBackupSegment(video, stats, 10, 1500, 1200), true);
+  assert.equal(needsBackupSegment({ ...video, paused: true }, stats, 10, 1500, 1200), true);
+  assert.equal(needsBackupSegment({ ...video, seeking: false, paused: true }, stats, 10, 5000, 1200), false);
+  assert.equal(needsBackupSegment({ ...video, readyState: 4 }, stats, 10, 5000, 1200), false);
+  assert.equal(needsBackupSegment(video, stats, 10, 5000, 1190), false);
+  assert.equal(needsBackupSegment(video, stats, 10, 5000, 1210), false);
+  assert.equal(needsBackupSegment(video, { ...stats, loaded: 2800000 }, 10, 1500, 1200), false);
+});
 
 const TICK = STALL_DEFAULTS.tickMs;
 
@@ -46,6 +81,20 @@ const firstSwitch = (decisions) => decisions.find((item) => item.action === "swi
 test("normal playback never triggers anything", () => {
   const h = harness();
   assert.deepEqual(actions(h.play(120)), []);
+});
+
+test("移动端原生欧乐在起播无进展 10 秒或连续断流 5 秒时尝试备用中转", () => {
+  const h = harness({ mobile: true, hasMediaRelay: true });
+  assert.deepEqual(actions(h.run(h.seconds(10), { readyState: 0 })), []);
+  assert.equal(firstSwitch(h.run(1, { readyState: 0 })).reason, "startup");
+  h.monitor.reset();
+  h.play(3);
+  assert.deepEqual(actions(h.stall(5)), []);
+  assert.equal(firstSwitch(h.stall(0.5)).reason, "hard");
+  const other = harness({ mobile: true });
+  assert.deepEqual(actions(other.run(other.seconds(11), { readyState: 0 })), []);
+  other.play(3);
+  assert.deepEqual(actions(other.stall(6)), []);
 });
 
 test("startup: no metadata for 10s while paused switches line (autoplay blocked and source dead)", () => {

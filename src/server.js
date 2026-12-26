@@ -13,7 +13,6 @@ import { enrichMetadata } from "./metadata.js";
 import { stripAdBlocks } from "../public/ad-filter.js";
 import { normalizeVideoUrl, resolveStream } from "./provider.js";
 import { resolveWithBrowser } from "./providers/jx-browser.js";
-import { resolveBingdouWithBrowser } from "./providers/bingdou-browser.js";
 import { enabledHttpChannels, resolveHttpChannel } from "./providers/http.js";
 import { loadCatalogTitle, searchCatalog } from "./catalog.js";
 import {
@@ -29,11 +28,17 @@ import { assertPublicMediaUrl, openMedia } from "./media.js";
 import { createChannelHealth } from "./channels/health.js";
 import { createChannelRegistry } from "./channels/registry.js";
 import { createSessionStore, formatSseEvent, parseCursor } from "./parse-session.js";
-import { absolutizePlaylist, lineKey, segmentHosts } from "./playlist.js";
+import { absolutizePlaylist, lineKey, proxyPlaylist, segmentHosts } from "./playlist.js";
 import { extractExpiry, normalizeType, validateStream } from "./stream.js";
 
 const RECORDED_SUCCESS = new Set(["snapshot", "benchmarked", "unverified", "duplicate"]);
 const LOCAL_ENV_ERRORS = new Set(["BROWSER_UNAVAILABLE", "BROWSER_ERROR"]);
+
+// fetch 的连接错误带有 TypeError 原因。HTTP 拒绝、非 JSON 和内容错误沿用已有处理。
+function isDetailNetworkError(err) {
+  return err?.code === "UPSTREAM_TIMEOUT" ||
+    (err?.code === "UPSTREAM_ERROR" && err.cause instanceof TypeError);
+}
 
 const STATIC_FILES = new Map([
   [
@@ -48,6 +53,22 @@ const STATIC_FILES = new Map([
     "/app.js",
     {
       file: "app.js",
+      type: "text/javascript; charset=utf-8",
+      cache: "no-cache",
+    },
+  ],
+  [
+    "/olevod-access.js",
+    {
+      file: "olevod-access.js",
+      type: "text/javascript; charset=utf-8",
+      cache: "no-cache",
+    },
+  ],
+  [
+    "/media-route.js",
+    {
+      file: "media-route.js",
       type: "text/javascript; charset=utf-8",
       cache: "no-cache",
     },
@@ -261,7 +282,6 @@ export function createServer({
   resolveBrowser = resolveWithBrowser,
   httpChannels = enabledHttpChannels(config.httpProviderIds),
   resolveHttp = resolveHttpChannel,
-  resolveBingdou = config.enableBrowserProvider ? resolveBingdouWithBrowser : null,
   sourceChannels = listChannels(),
   validate = validateStream,
   guardMedia = assertPublicMediaUrl,
@@ -297,6 +317,10 @@ export function createServer({
   ];
   const sessions = createSessionStore({ ttlMs: cacheTtlMs, maxSessions: cacheMaxEntries, now });
   const danmakuCache = new Map();
+  const siteSearchCache = new Map();
+  const catalogSearchCache = new Map();
+  const episodesCache = new Map();
+  const titleCache = new Map();
   const providerCooldowns = new Map();
 
   function getCached(cache, key) {
@@ -367,7 +391,7 @@ export function createServer({
         kind: channel.resolveKind || "api",
         probe: entry.probe,
         eager: channel.eagerLine === true,
-        run: () => channel.resolve(sourceUrl, { timeoutMs: config.requestTimeoutMs, now }),
+        run: (timeoutMs = config.requestTimeoutMs) => channel.resolve(sourceUrl, { timeoutMs, now }),
       });
     }
     if (!directOnly) {
@@ -404,7 +428,6 @@ export function createServer({
           probe,
           run: () => resolveHttp(channel, sourceUrl, {
             timeoutMs: config.httpProviderTimeoutMs,
-            resolveBrowserPage: resolveBingdou,
           }),
         });
       }
@@ -427,7 +450,7 @@ export function createServer({
     // running 必须在第一个 await 之前置位，调用方依赖它判断是否有一轮正在进行。
     session.running = true;
     session.rounds += 1;
-    session.lastRoundAt = now();
+    session.nextRoundAt = now() + refreshMinMs;
     const round = session.rounds;
     const sourceUrl = session.sourceUrl;
     const startedAt = performance.now();
@@ -436,6 +459,7 @@ export function createServer({
     let resolvedCount = 0;
     let validatedCount = 0;
     let hasVerifiedLine = false;
+    let detailUnavailable = false;
 
     const emitDiagnostic = (diagnostic) => {
       diagnostics.push(diagnostic);
@@ -480,6 +504,10 @@ export function createServer({
         ...(Number.isFinite(expiresAtMs) ? { expiresAtMs } : {}),
         round,
       };
+      // 原生播放器可能在快照会话过期后才断流。欧乐的长期清单可由本站重新读取。
+      if (line.provider === "olevod" && line.snapshot && line.verified && !line.shortLived) {
+        line.relayUrl = `/api/media?url=${encodeURIComponent(candidate.playUrl)}&proxy=1`;
+      }
       session.emit("line", line);
       if (line.verified) hasVerifiedLine = true;
       logger.info("resolve.line", {
@@ -500,6 +528,20 @@ export function createServer({
       return line;
     };
 
+    // 欧乐只有一个解析渠道。同一轮的观众共享一次补试，健康账本只记录最终结果。
+    const resolveCandidate = async (item) => {
+      try {
+        return await item.run();
+      } catch (err) {
+        if (item.id !== "olevod" || !isDetailNetworkError(err)) throw err;
+        logger.warn("resolve.retry", {
+          provider: item.id, code: err.code, causeCode: err.cause?.cause?.code ?? err.cause?.code,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return item.run(Math.min(5000, config.requestTimeoutMs));
+      }
+    };
+
     const runOne = async (item) => {
       const itemStartedAt = performance.now();
       const diagnostic = { provider: item.id, kind: item.kind };
@@ -515,11 +557,12 @@ export function createServer({
         finish("cooldown");
         return null;
       }
+      let result;
       let candidate;
       let key = null;
       let snapshotText = null;
       try {
-        const result = await item.run();
+        result = await resolveCandidate(item);
         providerCooldowns.delete(item.id);
         if (!result) {
           finish("empty");
@@ -569,11 +612,16 @@ export function createServer({
           session.seenKeys.add(key);
         }
       } catch (err) {
-        if (["UPSTREAM_ERROR", "UPSTREAM_TIMEOUT", "BROWSER_UNAVAILABLE", "BROWSER_ERROR"].includes(err?.code)) {
+        if (!result && item.id === "olevod" && isDetailNetworkError(err)) {
+          detailUnavailable = true;
+        } else if (["UPSTREAM_ERROR", "UPSTREAM_TIMEOUT", "BROWSER_UNAVAILABLE", "BROWSER_ERROR"].includes(err?.code)) {
           providerCooldowns.set(item.id, now() + 30_000);
         }
         finish("rejected", { code: err?.code, message: err?.message, detail: err?.detail });
-        logger.warn("stream.rejected", { provider: item.id, message: err?.message, detail: err?.detail });
+        logger.warn("stream.rejected", {
+          provider: item.id, code: err?.code, message: err?.message, detail: err?.detail,
+          causeCode: err?.cause?.cause?.code ?? err?.cause?.code,
+        });
         return null;
       }
 
@@ -734,6 +782,13 @@ export function createServer({
         ms,
       });
       if (session.lineCount === 0) {
+        if (detailUnavailable) {
+          // 瞬时连接失败仅限制当前页面，避免其他剧集也被整个渠道的冷却时间挡住。
+          session.nextRoundAt = now() + Math.min(refreshMinMs, 2000);
+          session.running = false;
+          session.emit("failed", { round, code: "PARSE_FAILED", message: "欧乐剧集信息暂时获取失败，请稍后重试。" });
+          return;
+        }
         const [code, message] = validatedCount
           ? ["STREAM_INVALID", "播放线路测速均未通过"]
           : resolvedCount
@@ -770,7 +825,7 @@ export function createServer({
       return session;
     }
     const wantsRound = refresh || session.lineCount === 0;
-    if (!session.running && wantsRound && now() - session.lastRoundAt >= refreshMinMs) {
+    if (!session.running && wantsRound && now() >= session.nextRoundAt) {
       void runRound(session);
     }
     return session;
@@ -831,14 +886,16 @@ export function createServer({
     if (typeof text !== "string") {
       throw new AppError("SNAPSHOT_EXPIRED", 404, "线路快照已过期，请重新解析");
     }
+    const proxyMode = requestUrl.searchParams.get("proxy") === "1";
+    const body = proxyMode ? proxyPlaylist(text) : text;
     res.writeHead(200, {
       ...SECURITY_HEADERS,
       "content-type": "application/vnd.apple.mpegurl; charset=utf-8",
-      "content-length": Buffer.byteLength(text),
+      "content-length": Buffer.byteLength(body),
       "cache-control": "no-store",
     });
     if (req.method === "HEAD") res.end();
-    else res.end(text);
+    else res.end(body);
   }
 
   async function handleDanmaku(res, requestUrl) {
@@ -904,34 +961,56 @@ export function createServer({
   }
 
   async function handleSearch(res, requestUrl) {
-    const kw =
+    const rawKeyword =
       requestUrl.searchParams.get("kw") ||
       requestUrl.searchParams.get("q") ||
       "";
-    if (!kw.trim()) {
+    const keyword = rawKeyword.trim();
+    if (!keyword) {
       throw new AppError("INVALID_KEYWORD", 400, "缺少搜索关键词");
     }
-    const items = await search(kw.trim());
+    const cacheKey = keyword.toLowerCase();
+    let cached = getCached(catalogSearchCache, cacheKey);
+    const cachedHit = Boolean(cached);
+    let items = cached?.data;
+    if (!items) {
+      items = await search(keyword);
+      if (items.length > 0) {
+        cached = storeCached(catalogSearchCache, cacheKey, items, now() + cacheTtlMs);
+      }
+    }
     logger.info("search.completed", {
-      keyword: kw.trim().slice(0, 80),
+      keyword: keyword.slice(0, 80),
       count: items.length,
+      cached: cachedHit,
     });
     sendJson(res, 200, { ok: true, data: { items } });
   }
 
   async function handleSiteSearch(res, requestUrl) {
-    const kw =
+    const rawKeyword =
       requestUrl.searchParams.get("kw") ||
       requestUrl.searchParams.get("q") ||
       "";
-    if (!kw.trim()) {
+    const keyword = rawKeyword.trim();
+    if (!keyword) {
       throw new AppError("INVALID_KEYWORD", 400, "缺少搜索关键词");
     }
-    const sites = await searchChannelsFn(kw.trim());
+    const cacheKey = keyword.toLowerCase();
+    let cached = getCached(siteSearchCache, cacheKey);
+    const cachedHit = Boolean(cached);
+    let sites = cached?.data;
+    if (!sites) {
+      sites = await searchChannelsFn(keyword);
+      if (sites.length > 0) {
+        cached = storeCached(siteSearchCache, cacheKey, sites, now() + cacheTtlMs);
+      }
+    }
     logger.info("site_search.completed", {
-      keyword: kw.trim().slice(0, 80),
+      keyword: keyword.slice(0, 80),
       sites: sites.map((site) => site.id).join(","),
       count: sites.reduce((sum, site) => sum + site.items.length, 0),
+      cached: cachedHit,
     });
     sendJson(res, 200, { ok: true, data: { sites } });
   }
@@ -941,18 +1020,32 @@ export function createServer({
     if (!pageUrl.trim()) {
       throw new AppError("BAD_REQUEST", 400, "缺少视频页面地址");
     }
-    const episodes = await loadEpisodesFn(pageUrl.trim());
+    const target = pageUrl.trim();
+    let cached = getCached(episodesCache, target);
+    const cachedHit = Boolean(cached);
+    let episodes = cached?.data;
+    if (!episodes) {
+      episodes = await loadEpisodesFn(target);
+      if (episodes.length > 0) {
+        cached = storeCached(episodesCache, target, episodes, now() + cacheTtlMs);
+      }
+    }
     logger.info("episodes.loaded", {
-      host: hostOf(pageUrl),
+      host: hostOf(target),
       count: episodes.length,
+      cached: cachedHit,
     });
     sendJson(res, 200, { ok: true, data: { episodes } });
   }
 
   async function handleMedia(req, res, requestUrl) {
     const target = requestUrl.searchParams.get("url") || "";
+    const proxyMode = requestUrl.searchParams.get("proxy") === "1";
     const startedAt = Date.now();
-    const response = await openMediaFn(target, req.headers);
+    // 原生播放器连清单也会请求 bytes=0-。改写后字节位置会变化，清单须完整读取。
+    const playlistPath = /\.m3u8$/i.test(target.split(/[?#]/, 1)[0]);
+    const fullPlaylist = proxyMode && playlistPath && req.method === "GET";
+    const response = await openMediaFn(target, fullPlaylist ? { ...req.headers, range: undefined } : req.headers);
     const contentType = response.headers.get("content-type") || "application/octet-stream";
     const headers = {
       "content-type": contentType,
@@ -963,14 +1056,17 @@ export function createServer({
       if (value) headers[name] = value;
     }
     let buffered = null;
-    const looksLikePlaylist = /mpegurl/i.test(contentType) || /\.m3u8(?:$|[?#])/i.test(target);
+    const looksLikePlaylist = /mpegurl/i.test(contentType) || playlistPath;
     if (req.method !== "HEAD" && response.status === 200 && response.body && looksLikePlaylist) {
       const raw = Buffer.from(await response.arrayBuffer());
       let out = raw;
       const text = raw.toString("utf8");
       if (text.trimStart().startsWith("#EXTM3U")) {
         const cleaned = stripAdBlocks(text, target);
-        const rewritten = absolutizePlaylist(cleaned.removed.length ? cleaned.text : text, target);
+        const sourceText = cleaned.removed.length ? cleaned.text : text;
+        const rewritten = proxyMode
+          ? proxyPlaylist(sourceText, target)
+          : absolutizePlaylist(sourceText, target);
         if (rewritten !== text) out = Buffer.from(rewritten, "utf8");
       }
       buffered = out;
@@ -1024,6 +1120,7 @@ export function createServer({
       "playback.switch",
       "playback.failed",
       "playback.recover",
+      "playback.route",
       "playback.capabilities",
       "playback.hls_error",
       "playback.video_error",
@@ -1055,6 +1152,12 @@ export function createServer({
     ]) {
       if (typeof body[key] === "boolean") fields[key] = body[key];
     }
+    if (event === "playback.route" && Array.isArray(body.samples)) {
+      fields.samples = body.samples.slice(0, 3).filter((sample) =>
+        typeof sample?.host === "string" && /^cf-media(?:-v[46])?\.jiongka\.dpdns\.org$/.test(sample.host) &&
+        ["4", "6"].includes(sample.family) && Number.isFinite(sample.speedKBps) && sample.speedKBps >= 0
+      ).map(({ host, family, speedKBps }) => ({ host, family, speedKBps: Math.round(speedKBps) }));
+    }
     logger.info(event, fields);
     sendJson(res, 200, { ok: true });
   }
@@ -1062,11 +1165,19 @@ export function createServer({
   async function handleTitle(res, requestUrl) {
     const cat = requestUrl.searchParams.get("cat") || "";
     const id = requestUrl.searchParams.get("id") || "";
-    const data = await loadTitle(cat, id);
+    const cacheKey = `${cat}\u0000${id}`;
+    let cached = getCached(titleCache, cacheKey);
+    const cachedHit = Boolean(cached);
+    let data = cached?.data;
+    if (!data) {
+      data = await loadTitle(cat, id);
+      if (data) cached = storeCached(titleCache, cacheKey, data, now() + cacheTtlMs);
+    }
     logger.info("title.loaded", {
       cat,
       id,
       title: data?.title || "",
+      cached: cachedHit,
       platforms: (data?.platforms || []).map((item) => ({
         id: item.id,
         episodes: Array.isArray(item.episodes) ? item.episodes.length : 0,

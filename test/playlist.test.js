@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { absolutizePlaylist, lineKey, segmentHosts, segmentUrls } from "../src/playlist.js";
+import { absolutizePlaylist, lineKey, proxyPlaylist, segmentHosts, segmentUrls } from "../src/playlist.js";
 
 const BASE = "https://cdn.example/path/index.m3u8?token=abc";
 
@@ -30,6 +30,18 @@ test("absolutizePlaylist resolves segment lines and URI attributes against the p
 test("absolutizePlaylist keeps the original line endings", () => {
   const out = absolutizePlaylist("#EXTM3U\r\n#EXTINF:5,\r\na.ts\r\n", BASE);
   assert.equal(out, "#EXTM3U\r\n#EXTINF:5,\r\nhttps://cdn.example/path/a.ts\r\n");
+});
+
+test("proxyPlaylist wraps child playlists, segments and URI attributes", () => {
+  const wrap = (url) => `/api/media?url=${encodeURIComponent(url)}&proxy=1`;
+  const out = proxyPlaylist(PLAYLIST, BASE);
+  assert.ok(out.includes(`URI="${wrap("https://cdn.example/path/key.bin")}"`));
+  assert.ok(out.includes(`URI="${wrap("https://cdn.example/path/init.mp4")}"`));
+  assert.ok(out.includes(`\n${wrap("https://cdn.example/path/seg1.ts")}\n`));
+  assert.ok(out.includes(`\n${wrap("https://other.example/seg2.ts?e=xyz")}\n`));
+  assert.match(out, /^#EXTINF:10,$/m);
+  assert.equal(proxyPlaylist("#EXTM3U\r\nseg.ts\r\n", "https://cdn.example/a/list.m3u8"), "#EXTM3U\r\n/api/media?url=" + encodeURIComponent("https://cdn.example/a/seg.ts") + "&proxy=1\r\n");
+  assert.equal(proxyPlaylist("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"data:text/plain,abc\"\n"), "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"data:text/plain,abc\"\n");
 });
 
 test("segmentUrls and segmentHosts list segments, most frequent host first", () => {

@@ -245,30 +245,32 @@ test("a short-lived m3u8 line is snapshotted at once and served from this site",
 });
 
 test("a short-lived line that is not a playlist cannot be snapshotted and is passed on unverified", async (t) => {
-  const bingdou = HTTP_CHANNELS.find((item) => item.id === "bingdou");
+  const lx = HTTP_CHANNELS.find((item) => item.id === "lx");
   const validated = [];
   const raced = [];
   const { base } = await start(t, {
     resolve: async () => { throw new AppError("PARSE_FAILED", 502, "no upstream"); },
-    httpChannels: [bingdou],
-    resolveBingdou: async () => ({ playUrl: "https://media.example/bingdou.mp4", type: "mp4" }),
-    resolveHttp: (channel, sourceUrl, options) => resolveHttpChannel(channel, sourceUrl, {
-      ...options,
-      request: async () => ({ text: '<iframe src="https://jiexi.bot.cd/?url=demo"></iframe>' }),
+    httpChannels: [lx],
+    resolveHttp: async () => ({
+      sourceUrl: SAMPLE,
+      playUrl: "https://media.example/lx.mp4",
+      type: "mp4",
+      provider: "lx",
+      shortLived: true,
     }),
     validate: async (url) => { validated.push(url); return { playlist: null }; },
     race: async (candidates) => { raced.push(candidates); return { winner: null, ranked: [] }; },
   });
   const result = await readResolve(base, SAMPLE);
   assert.equal(result.lines.length, 1);
-  assert.equal(result.lines[0].provider, "bingdou");
+  assert.equal(result.lines[0].provider, "lx");
   assert.equal(result.lines[0].verified, false);
   assert.equal(result.lines[0].snapshot, false);
   assert.equal(result.lines[0].shortLived, true);
-  assert.equal(result.lines[0].playUrl, "https://media.example/bingdou.mp4");
+  assert.equal(result.lines[0].playUrl, "https://media.example/lx.mp4");
   assert.deepEqual(validated, [], "没有清单可取，服务端不预读");
   assert.deepEqual(raced, []);
-  assert.equal(result.diagnostics.find((item) => item.provider === "bingdou").status, "unverified");
+  assert.equal(result.diagnostics.find((item) => item.provider === "lx").status, "unverified");
 });
 
 test("snapshots are served only for known lines and only while the session lives", async (t) => {
@@ -319,13 +321,13 @@ test("snapshots are served only for known lines and only while the session lives
 
 test("resolve diagnostics expose per-channel status and timing", async (t) => {
   const channel = HTTP_CHANNELS.find((item) => item.id === "qilin");
-  const pageChannel = HTTP_CHANNELS.find((item) => item.id === "jiexi789-page");
+  const pageChannel = HTTP_CHANNELS.find((item) => item.id === "lx");
   const media = "https://cdn.example/diagnostics.m3u8";
   let requests = 0;
   const { base } = await start(t, {
     httpChannels: [channel, pageChannel],
     resolveHttp: (entry, sourceUrl, options) => {
-      if (entry.id === "jiexi789-page") {
+      if (entry.id === "lx") {
         throw new AppError("PARSE_FAILED", 502, "上游解析失败，请稍后重试", {
           detail: { upstreamCode: 404 },
         });
@@ -348,21 +350,21 @@ test("resolve diagnostics expose per-channel status and timing", async (t) => {
   assert.equal(qilin.status, "snapshot");
   assert.equal(qilin.shortLived, true);
   assert.equal(qilin.playHost, "cdn.example");
-  const failed = result.diagnostics.find((item) => item.provider === "jiexi789-page");
+  const failed = result.diagnostics.find((item) => item.provider === "lx");
   assert.equal(failed.status, "rejected");
   assert.equal(failed.detail.upstreamCode, 404);
-  assert.equal(result.lines.some((item) => item.provider === "jiexi789-page"), false);
+  assert.equal(result.lines.some((item) => item.provider === "lx"), false);
 });
 
 test("verified HTTP channel lines still pass validation and racing", async (t) => {
-  const channel = HTTP_CHANNELS.find((item) => item.id === "jiexi789-page");
+  const channel = HTTP_CHANNELS.find((item) => item.id === "lx");
   let validated = 0;
   let raced = 0;
   const { base } = await start(t, {
     httpChannels: [channel],
     resolveHttp: async () => fakeResult({
-      provider: "jiexi789-page",
-      playUrl: "https://media.example/jiexi789-page.mp4",
+      provider: "lx",
+      playUrl: "https://media.example/lx.mp4",
       type: "mp4",
     }),
     validate: async () => {
@@ -387,7 +389,7 @@ test("verified HTTP channel lines still pass validation and racing", async (t) =
     },
   });
   const result = await readResolve(base, SAMPLE);
-  assert.deepEqual(result.lines.map((item) => item.provider).sort(), ["jiexi789-page", "test"]);
+  assert.deepEqual(result.lines.map((item) => item.provider).sort(), ["lx", "test"]);
   assert.equal(validated, 2);
   assert.equal(raced, 2);
 });
@@ -643,7 +645,7 @@ test("HTTP channel failures are isolated and resolution stays bounded", async (t
       peak = Math.max(peak, active);
       await sleep(5);
       active -= 1;
-      if (channel.id === "jiexi789-page") throw new AppError("PARSE_FAILED", 502, "not supported");
+      if (channel.id === "lx") throw new AppError("PARSE_FAILED", 502, "not supported");
       return fakeResult({
         provider: channel.id,
         playUrl: `https://media.example/${channel.id}.mp4`,
@@ -653,8 +655,8 @@ test("HTTP channel failures are isolated and resolution stays bounded", async (t
   });
   const result = await readResolve(base, SAMPLE);
   assert.ok(peak <= channels.length + 1);
-  assert.equal(result.lines.length, 3);
-  assert.equal(result.lines.some((item) => item.provider === "jiexi789-page"), false);
+  assert.equal(result.lines.length, 2);
+  assert.equal(result.lines.some((item) => item.provider === "lx"), false);
 });
 
 test("an upstream failure briefly cools down only that channel", async (t) => {
@@ -703,8 +705,8 @@ test("the same segments behind a different playlist host are a different line", 
   const { base } = await start(t, {
     resolve: async () => { throw new AppError("PARSE_FAILED", 502, "no upstream"); },
     resolveBrowser: jxOnly(async () => fakeResult({ provider: "jx-browser", playUrl: "https://edge-a.example/x.m3u8" })),
-    httpChannels: [HTTP_CHANNELS.find((item) => item.id === "jiexi789-page")],
-    resolveHttp: async () => fakeResult({ provider: "jiexi789-page", playUrl: "https://edge-b.example/x.m3u8" }),
+    httpChannels: [HTTP_CHANNELS.find((item) => item.id === "lx")],
+    resolveHttp: async () => fakeResult({ provider: "lx", playUrl: "https://edge-b.example/x.m3u8" }),
     validate: async () => ({ playlist: "#EXTM3U\n#EXTINF:1,\nhttps://omts.example/same.ts\n" }),
   });
   const result = await readResolve(base, SAMPLE);
@@ -713,58 +715,61 @@ test("the same segments behind a different playlist host are a different line", 
 });
 
 test("a fallback channel runs only when no verified line exists", async (t) => {
-  const bingdou = HTTP_CHANNELS.find((item) => item.id === "bingdou");
-  const run = async (primaryResolve, extra = {}) => {
-    let browserCalls = 0;
+  const fallbackChannel = { id: "fallback-test", name: "备用测试", endpoint: "https://fallback.example.com/?url=", shortLived: true, fallback: true };
+  const run = async (primaryResolve) => {
+    let fallbackCalls = 0;
     const { base } = await start(t, {
       resolve: primaryResolve,
-      httpChannels: [bingdou, ...(extra.channels || [])],
-      resolveBingdou: async () => {
-        browserCalls += 1;
-        return { playUrl: "https://media.example/bingdou.mp4", type: "mp4" };
+      httpChannels: [fallbackChannel],
+      resolveHttp: async (channel) => {
+        fallbackCalls += 1;
+        return {
+          sourceUrl: SAMPLE,
+          playUrl: `https://media.example/${channel.id}.mp4`,
+          type: "mp4",
+          provider: channel.id,
+          shortLived: true,
+        };
       },
-      resolveHttp: (channel, sourceUrl, options) => resolveHttpChannel(channel, sourceUrl, {
-        ...options,
-        request: extra.request || (async () => ({ text: '<iframe src="https://jiexi.bot.cd/?url=demo"></iframe>' })),
-      }),
     });
-    return { result: await readResolve(base, SAMPLE), browserCalls };
+    return { result: await readResolve(base, SAMPLE), fallbackCalls };
   };
 
   const primaryOk = await run(async () => fakeResult());
   assert.deepEqual(primaryOk.result.lines.map((item) => item.provider), ["test"]);
-  assert.equal(primaryOk.browserCalls, 0);
+  assert.equal(primaryOk.fallbackCalls, 0);
   assert.equal(
-    primaryOk.result.diagnostics.find((item) => item.provider === "bingdou").status,
+    primaryOk.result.diagnostics.find((item) => item.provider === "fallback-test").status,
     "fallback-skipped",
   );
 
   const primaryFailed = await run(async () => {
     throw new AppError("PARSE_FAILED", 502, "no upstream");
   });
-  assert.deepEqual(primaryFailed.result.lines.map((item) => item.provider), ["bingdou"]);
-  assert.equal(primaryFailed.browserCalls, 1);
+  assert.deepEqual(primaryFailed.result.lines.map((item) => item.provider), ["fallback-test"]);
+  assert.equal(primaryFailed.fallbackCalls, 1);
+  assert.equal(primaryFailed.result.lines[0].verified, false);
 });
 
 test("a snapshot line counts as a verified line, so the fallback channel stays idle", async (t) => {
   const qilin = HTTP_CHANNELS.find((item) => item.id === "qilin");
-  const bingdou = HTTP_CHANNELS.find((item) => item.id === "bingdou");
-  let browserCalls = 0;
+  const fallbackChannel = { id: "fallback-test", name: "备用测试", endpoint: "https://fallback.example.com/?url=", shortLived: true, fallback: true };
+  let fallbackCalls = 0;
   const { base } = await start(t, {
     resolve: async () => { throw new AppError("PARSE_FAILED", 502, "no upstream"); },
-    httpChannels: [qilin, bingdou],
-    resolveBingdou: async () => {
-      browserCalls += 1;
-      return { playUrl: "https://media.example/bingdou.mp4", type: "mp4" };
+    httpChannels: [qilin, fallbackChannel],
+    resolveHttp: async (channel) => {
+      if (channel.id === "qilin") {
+        return { sourceUrl: SAMPLE, playUrl: "https://media.example/qilin.m3u8", type: "m3u8", provider: "qilin", shortLived: true };
+      }
+      fallbackCalls += 1;
+      return { sourceUrl: SAMPLE, playUrl: "https://media.example/fallback.mp4", type: "mp4", provider: channel.id, shortLived: true };
     },
-    resolveHttp: async (channel) => channel.id === "qilin"
-      ? { sourceUrl: SAMPLE, playUrl: "https://media.example/qilin.m3u8", type: "m3u8", provider: "qilin", shortLived: true }
-      : { sourceUrl: SAMPLE, playUrl: "https://media.example/bingdou.mp4", type: "mp4", provider: "bingdou", shortLived: true },
     validate: async () => ({ playlist: "#EXTM3U\n#EXTINF:1,\nseg.ts\n" }),
   });
   const result = await readResolve(base, SAMPLE);
   assert.deepEqual(result.lines.map((item) => item.provider), ["qilin"]);
-  assert.equal(browserCalls, 0);
+  assert.equal(fallbackCalls, 0);
 });
 
 // 渠道健康：连续几个自然日都没有可用结果的渠道会被摘除，之后不再参与解析。
@@ -903,16 +908,16 @@ test("a removed channel is probed once per interval and revived by a successful 
 test("local environment failures and cooldown skips are not counted against a channel", async (t) => {
   const health = createChannelHealth({ timeZone: "UTC" });
   const registry = createChannelRegistry({
-    builtins: [{ id: "bingdou", name: "冰豆", endpoint: "https://bd.example.com/?url=", shortLived: true, fallback: true }],
+    builtins: [{ id: "fallback-test", name: "备用测试", endpoint: "https://fallback.example.com/?url=", shortLived: true, fallback: true }],
     health,
   });
   const { base } = await start(t, {
     channelRegistry: registry,
     resolve: async () => { throw new AppError("STREAM_INVALID", 502, "primary down"); },
-    resolveHttp: async () => { throw new AppError("BROWSER_UNAVAILABLE", 503, "冰豆渠道需要无头 Chrome"); },
+    resolveHttp: async () => { throw new AppError("BROWSER_UNAVAILABLE", 503, "需要无头 Chrome"); },
   });
   await readResolve(base, SAMPLE);
-  assert.equal(health.status("bingdou").today.attempts, 0, "没装 Chrome 是本机问题，不算渠道失败");
+  assert.equal(health.status("fallback-test").today.attempts, 0, "本机环境问题不算渠道失败");
   assert.equal(health.status("jiexi789").today.attempts, 1);
   assert.equal(health.status("jiexi789").today.successes, 0);
 });
@@ -1048,6 +1053,52 @@ test("GET /api/media rewrites relative playlist URLs and strips spliced ads", as
   assert.match(mediaText, /https:\/\/cdn\.example\/path\/seg-10\.ts/);
 });
 
+test("GET /api/media?proxy=1 wraps child playlist and segment URLs through the local proxy", async (t) => {
+  const body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nindex-v1-a1.m3u8\n";
+  const { base } = await start(t, {
+    openMediaFn: async () =>
+      new Response(body, {
+        status: 200,
+        headers: { "content-type": "application/vnd.apple.mpegurl" },
+      }),
+  });
+  const target = "https://cdn.example/path/master.m3u8";
+  const response = await fetch(`${base}/api/media?proxy=1&url=${encodeURIComponent(target)}`);
+  assert.equal(response.status, 200);
+  const text = await response.text();
+  const wrapped = `/api/media?url=${encodeURIComponent("https://cdn.example/path/index-v1-a1.m3u8")}&proxy=1`;
+  assert.ok(text.includes(wrapped));
+});
+
+test("原生 HLS 带 Range 时仍改写完整子清单，分片保留原始 Range", async (t) => {
+  const ranges = [];
+  const { base } = await start(t, {
+    openMediaFn: async (url, headers) => {
+      ranges.push(headers.range);
+      if (url.endsWith("seg.ts")) {
+        return new Response("ab", { status: 206, headers: { "content-range": "bytes 0-1/4" } });
+      }
+      return new Response("#EXTM3U\n#EXTINF:10,\nseg.ts\n", {
+        status: headers.range ? 206 : 200,
+        headers: { "content-type": "application/vnd.apple.mpegurl" },
+      });
+    },
+  });
+  const target = "https://cdn.example/path/index.m3u8?token=abc";
+  const url = `${base}/api/media?url=${encodeURIComponent(target)}`;
+  const headers = { range: "bytes=0-" };
+  const playlist = await fetch(`${url}&proxy=1`, { headers });
+  assert.equal(playlist.status, 200);
+  const segment = (await playlist.text()).trim().split("\n").at(-1);
+  assert.equal(segment, `/api/media?url=${encodeURIComponent("https://cdn.example/path/seg.ts")}&proxy=1`);
+  const response = await fetch(base + segment, { headers: { range: "bytes=0-1" } });
+  assert.equal(response.status, 206);
+  assert.equal(response.headers.get("content-range"), "bytes 0-1/4");
+  assert.equal(await response.text(), "ab");
+  assert.equal((await fetch(url, { headers })).status, 206);
+  assert.deepEqual(ranges, [undefined, "bytes=0-1", "bytes=0-"]);
+});
+
 test("GET /api/health reports service status", async (t) => {
   const { base } = await start(t);
   const { response, body } = await getJson(`${base}/api/health`);
@@ -1095,7 +1146,7 @@ test("player vendor assets are served", async (t) => {
 
 test("front-end script modules are served", async (t) => {
   const { base } = await start(t);
-  for (const asset of ["/app.js", "/ad-filter.js", "/danmaku-text.js", "/stall-monitor.js", "/line-book.js", "/resolve-stream.js"]) {
+  for (const asset of ["/app.js", "/ad-filter.js", "/danmaku-text.js", "/stall-monitor.js", "/line-book.js", "/resolve-stream.js", "/olevod-access.js", "/media-route.js", "/media-loader.js"]) {
     const response = await fetch(`${base}${asset}`, {
       signal: AbortSignal.timeout(5000),
     });
@@ -1380,6 +1431,14 @@ test("POST /api/client-log records capabilities, HLS/video errors and watchdog s
     { event: "playback.hls_error", pageHost: "www.olevod.com", playHost: "cloud.yuntongclouds.com", provider: "olevod", episode: "第01集", errorType: "networkError", details: "fragLoadError", fatal: true, status: 403, errorMessage: "boom", host: "cloud.yuntongclouds.com", segmentHost: "cloud.yuntongclouds.com", readyState: 1, paused: true, currentTime: 1.234, extra: "x".repeat(500) },
     { event: "playback.video_error", pageHost: "www.olevod.com", playHost: "cloud.yuntongclouds.com", provider: "olevod", episode: "第01集", videoCode: 3, videoMessage: "decode failed", readyState: 0, networkState: 2, paused: true, currentTime: 0 },
     { event: "playback.watchdog", pageHost: "www.olevod.com", playHost: "cloud.yuntongclouds.com", provider: "olevod", episode: "第01集", reason: "startup", readyState: 0, paused: true, currentTime: 0, blockedMs: 10000, idleMs: 10000, loaded: 12 },
+    {
+      event: "playback.route",
+      samples: [
+        { host: "cf-media-v4.jiongka.dpdns.org", family: "4", speedKBps: 610.7, url: "drop" },
+        { host: "other.test", family: "4", speedKBps: 1000 },
+        { host: "cf-media.jiongka.dpdns.org", family: "6", speedKBps: -1 },
+      ],
+    },
   ];
   for (const body of events) {
     const response = await fetch(`${base}/api/client-log`, {
@@ -1408,6 +1467,9 @@ test("POST /api/client-log records capabilities, HLS/video errors and watchdog s
   assert.equal(playbackLogs[2].fields.networkState, 2);
   assert.equal(playbackLogs[3].fields.blockedMs, 10000);
   assert.equal(playbackLogs[3].fields.loaded, 12);
+  assert.deepEqual(playbackLogs[4].fields.samples, [
+    { host: "cf-media-v4.jiongka.dpdns.org", family: "4", speedKBps: 611 },
+  ]);
 });
 
 const OLEVOD_PAGE = "https://www.olevod.com/player/vod/2-88282-1.html";
@@ -1462,12 +1524,34 @@ test("an olevod player page streams the resolved line and records a health succe
   assert.equal(line.verified, true);
   assert.equal(line.snapshot, true);
   assert.equal(line.shortLived, false);
+  assert.equal(line.relayUrl, `/api/media?url=${encodeURIComponent(OLEVOD_MEDIA)}&proxy=1`);
   assert.equal(health.status("olevod").today.attempts, 1);
   assert.equal(health.status("olevod").today.successes, 1);
   const status = await getJson(`${base}/api/channels`);
   const channel = status.body.data.channels.find((item) => item.id === "olevod");
   assert.equal(channel.state, "active");
   assert.equal(channel.today.attempts, 1);
+});
+
+test("欧乐播放中快照过期后，已校验的备用清单仍可中转", async (t) => {
+  let now = 1000;
+  const { base } = await start(t, {
+    now: () => now,
+    cacheTtlMs: 60_000,
+    sourceChannels: withOlevodResolve(async (sourceUrl) =>
+      fakeResult({ sourceUrl, playUrl: OLEVOD_MEDIA, provider: "olevod", shortLived: false })),
+    openMediaFn: async (target) => {
+      assert.equal(target, OLEVOD_MEDIA);
+      return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nindex.m3u8\n");
+    },
+  });
+  const [line] = (await readResolve(base, OLEVOD_PAGE)).lines;
+  now += 61_000;
+  assert.equal((await fetch(base + line.playUrl)).status, 404);
+  const relay = await fetch(base + line.relayUrl, { headers: { range: "bytes=0-" } });
+  assert.equal(relay.status, 200);
+  const child = new URL("index.m3u8", OLEVOD_MEDIA);
+  assert.ok((await relay.text()).includes(`/api/media?url=${encodeURIComponent(child.href)}&proxy=1`));
 });
 
 test("an olevod page skips generic HTTP and browser resolvers", async (t) => {
@@ -1550,6 +1634,71 @@ test("an olevod line is emitted before the background benchmark finishes", async
   assert.ok(bench, "后台测速结束后记录 resolve.benchmark");
   assert.equal(bench.fields.score, 714);
   assert.equal(bench.fields.speedKBps, 800);
+});
+
+function detailNetworkError() {
+  const cause = new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
+  return new AppError("UPSTREAM_ERROR", 502, "远端请求失败", { cause });
+}
+
+test("欧乐详情请求遇到连接重置时同一轮补试一次，并发观众共用已校验快照", async (t) => {
+  const health = createChannelHealth({ timeZone: "UTC" });
+  let calls = 0;
+  let checked = 0;
+  const { base } = await start(t, {
+    refreshMinMs: 15000,
+    channelRegistry: createChannelRegistry({ builtins: [], health }),
+    sourceChannels: withOlevodResolve(async (sourceUrl) => {
+      calls += 1;
+      if (calls === 1) throw detailNetworkError();
+      return fakeResult({ sourceUrl, playUrl: OLEVOD_MEDIA, provider: "olevod" });
+    }),
+    validate: async () => {
+      checked += 1;
+      return { playlist: "#EXTM3U\n#EXTINF:10,\npart.ts" };
+    },
+  });
+  const viewers = await Promise.all([readResolve(base, OLEVOD_PAGE), readResolve(base, OLEVOD_PAGE)]);
+  assert.equal(calls, 2);
+  assert.equal(checked, 1);
+  for (const result of viewers) {
+    assert.equal(result.failed, undefined);
+    assert.equal(result.lines.length, 1);
+    assert.equal(result.lines[0].verified, true);
+    assert.equal(result.lines[0].snapshot, true);
+    assert.equal(result.lines[0].round, 1);
+    assert.equal(result.lines[0].id, viewers[0].lines[0].id);
+  }
+  assert.equal(health.status("olevod").today.attempts, 1);
+  assert.equal(health.status("olevod").today.successes, 1);
+});
+
+test("欧乐连续网络失败仅短暂限制本集，其他集可立即解析，本集可在 15 秒内恢复", async (t) => {
+  let clock = 100000;
+  const calls = [];
+  const other = OLEVOD_PAGE.replace("-1.html", "-2.html");
+  const { base } = await start(t, {
+    now: () => clock,
+    refreshMinMs: 15000,
+    sourceChannels: withOlevodResolve(async (sourceUrl) => {
+      calls.push(sourceUrl);
+      if (calls.length === 1) throw new AppError("UPSTREAM_TIMEOUT", 504, "远端请求超时");
+      if (calls.length === 2) throw detailNetworkError();
+      return fakeResult({ sourceUrl, playUrl: OLEVOD_MEDIA, provider: "olevod" });
+    }),
+  });
+  const first = await readResolve(base, OLEVOD_PAGE);
+  assert.equal(first.failed.code, "PARSE_FAILED");
+  assert.match(first.failed.message, /稍后重试/);
+  assert.equal(first.diagnostics.length, 1);
+  assert.equal((await readResolve(base, OLEVOD_PAGE)).lines.length, 0);
+  assert.deepEqual(calls, [OLEVOD_PAGE, OLEVOD_PAGE]);
+  assert.equal((await readResolve(base, other)).lines.length, 1);
+  clock += 3000;
+  const recovered = await readResolve(base, OLEVOD_PAGE, { after: first.cursor });
+  assert.equal(recovered.lines.length, 1);
+  assert.equal(recovered.done.round, 2);
+  assert.deepEqual(calls, [OLEVOD_PAGE, OLEVOD_PAGE, other, OLEVOD_PAGE]);
 });
 
 test("olevod upstream failures are recorded and put the resolver in cooldown", async (t) => {
@@ -1764,4 +1913,66 @@ test("GET /api/danmaku uses channel lookup to fill title and episode for olevod 
   assert.equal(body.data.provider, "danmu-api");
   assert.equal(lookupCalls.length, 1);
   assert.deepEqual(matchedInfo, [{ title: "新聊斋", episode: 1, year: 2026 }]);
+});
+
+test("search, site-search, episodes and title results are served from cache until TTL", async (t) => {
+  let clock = 100000;
+  const calls = { search: 0, siteSearch: 0, episodes: 0, title: 0 };
+  const { base } = await start(t, {
+    now: () => clock,
+    cacheTtlMs: 60000,
+    search: async (kw) => {
+      calls.search += 1;
+      return [{ id: "abc", cat: "2", title: kw, cover: "", remarks: "", desc: "", platforms: [] }];
+    },
+    searchChannelsFn: async (kw) => {
+      calls.siteSearch += 1;
+      return [{ id: "qq", name: "腾讯视频", items: [{ title: kw, pageUrl: "https://v.qq.com/x/cover/abc.html" }] }];
+    },
+    loadEpisodesFn: async (pageUrl) => {
+      calls.episodes += 1;
+      return [{ name: "第1集", pageUrl }];
+    },
+    loadTitle: async (cat, id) => {
+      calls.title += 1;
+      return { id, cat, title: "测试剧", platforms: [] };
+    },
+  });
+
+  for (let i = 0; i < 2; i += 1) {
+    const search = await getJson(`${base}/api/search?kw=${encodeURIComponent("狂飙")}`);
+    assert.equal(search.response.status, 200);
+    assert.equal(search.body.data.items.length, 1);
+    const site = await getJson(`${base}/api/site-search?kw=${encodeURIComponent("繁花")}`);
+    assert.equal(site.response.status, 200);
+    assert.equal(site.body.data.sites[0].id, "qq");
+    const episodes = await getJson(`${base}/api/episodes?url=${encodeURIComponent("https://www.iqiyi.com/v_1.html")}`);
+    assert.equal(episodes.response.status, 200);
+    assert.equal(episodes.body.data.episodes.length, 1);
+    const title = await getJson(`${base}/api/title?cat=2&id=abc`);
+    assert.equal(title.response.status, 200);
+    assert.equal(title.body.data.title, "测试剧");
+  }
+  assert.deepEqual(calls, { search: 1, siteSearch: 1, episodes: 1, title: 1 });
+
+  clock += 60001;
+  const expired = await getJson(`${base}/api/site-search?kw=${encodeURIComponent("繁花")}`);
+  assert.equal(expired.response.status, 200);
+  assert.equal(calls.siteSearch, 2);
+});
+
+test("empty site-search and episodes results are not cached so later searches can recover", async (t) => {
+  let calls = 0;
+  const { base } = await start(t, {
+    searchChannelsFn: async () => {
+      calls += 1;
+      return calls === 1 ? [] : [{ id: "youku", name: "优酷", items: [{ title: "恢复", pageUrl: "https://v.youku.com/v_show/id_X.html" }] }];
+    },
+    loadEpisodesFn: async () => [],
+  });
+  assert.equal((await getJson(`${base}/api/site-search?kw=abc`)).body.data.sites.length, 0);
+  assert.equal((await getJson(`${base}/api/site-search?kw=abc`)).body.data.sites.length, 1);
+  assert.equal(calls, 2);
+  const episodes = await getJson(`${base}/api/episodes?url=${encodeURIComponent("https://v.youku.com/v_show/id_X.html")}`);
+  assert.deepEqual(episodes.body.data.episodes, []);
 });

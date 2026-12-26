@@ -16,8 +16,40 @@ export const STALL_DEFAULTS = Object.freeze({
 
 const NONE = Object.freeze({ action: "none" });
 
-export function createStallMonitor(overrides = {}) {
-  const cfg = { ...STALL_DEFAULTS, ...overrides };
+// 续播可能从分片末尾开始。用当前连续缓冲决定备用请求最晚何时发出。
+export function needsBackupSegment(video, stats, duration, elapsedMs, fragmentStart) {
+  // 跳到未缓冲处时，目标分片到达前 seeking 可能一直为真，播放器也可能暂时暂停。
+  const waitingForSeek = video.seeking && video.readyState < 2 && Number.isFinite(fragmentStart) &&
+    video.currentTime >= fragmentStart && video.currentTime < fragmentStart + duration;
+  if (video.ended || (video.seeking && !waitingForSeek)) return false;
+  // Artplayer 首帧之前尚未调用 play()，此时 paused 也可能为真。
+  if (video.paused && video.readyState !== 0 && !waitingForSeek) return false;
+  const rate = video.playbackRate || 1;
+  const ranges = video.buffered;
+  let remaining = 0;
+  for (let i = 0; i < ranges.length; i += 1) {
+    if (ranges.start(i) <= video.currentTime && ranges.end(i) >= video.currentTime) {
+      remaining = (ranges.end(i) - video.currentTime) / rate;
+      break;
+    }
+  }
+  if (remaining > 5) return false;
+  const delay = waitingForSeek || (remaining <= 2.5 && video.readyState > 0)
+    ? 1500 : Math.min(5000, duration * 500 / rate);
+  if (elapsedMs < delay) return false;
+  if (stats?.loaded > 0 && stats.total > stats.loaded) {
+    const eta = elapsedMs * (stats.total - stats.loaded) / stats.loaded;
+    if (eta < remaining * 800 && elapsedMs < duration * 1000 / rate) return false;
+  }
+  // 快下完时保留带宽给当前请求。
+  return elapsedMs >= duration * 1000 / rate || !(stats?.total > 0 && stats.loaded >= stats.total * 0.85);
+}
+
+export function createStallMonitor({ mobile = false, hasMediaRelay = false, ...overrides } = {}) {
+  const mobileTimeouts = mobile && !hasMediaRelay
+    ? { startupTimeoutMs: 45_000, startupMaxMs: 180_000, hardStallMs: 12_000 }
+    : {};
+  const cfg = { ...STALL_DEFAULTS, ...mobileTimeouts, ...overrides };
   let state;
 
   function reset() {

@@ -5,14 +5,48 @@ import {
   cloudflareMediaUrl,
   createMediaLoaderClass,
   isOuleCdnHost,
+  retryNativeRelay,
   shouldRetryWithHkRelay,
 } from "../public/media-loader.js";
 
-function makeHarness({ preferHk = false } = {}) {
+test("原生中转加载新清单后恢复播放位置和倍速，仅恢复一次", () => {
+  const video = Object.assign(new EventTarget(), {
+    currentTime: 125.5,
+    playbackRate: 1.5,
+    paused: false,
+    load() { this.paused = true; this.currentTime = 0; this.playbackRate = 1; },
+    play() { this.paused = false; },
+  });
+  const fallback = "https://video.example.test/api/snapshot?s=abc&l=L1&proxy=1";
+  retryNativeRelay(video, fallback);
+  assert.equal(video.src, fallback);
+  assert.equal(video.paused, false);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(video.currentTime, 125.5);
+  assert.equal(video.playbackRate, 1.5);
+  video.currentTime = 160;
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(video.currentTime, 160);
+});
+
+test("取消原生中转后，迟到的清单不能改动新视频的播放位置", () => {
+  const video = Object.assign(new EventTarget(), {
+    currentTime: 32, playbackRate: 1, paused: true,
+    load() { this.currentTime = 0; },
+    play() { assert.fail("暂停时不应自动播放"); },
+  });
+  const cancel = retryNativeRelay(video, "https://video.example.test/api/snapshot?proxy=1");
+  cancel();
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(video.currentTime, 0);
+});
+
+function makeHarness({ preferHk = false, mobileSegment } = {}) {
   const calls = [];
   const state = { preferHk, progress: 0, relayHosts: new Map(), ttl: 300000 };
   class FakeBaseLoader {
     constructor(config) {
+      this.stats = { loading: {}, loaded: 0, total: 0 };
       this.loaderOptions = config;
       this.currentCall = null;
     }
@@ -41,6 +75,9 @@ function makeHarness({ preferHk = false } = {}) {
     adFilterEnabled: () => false,
     filterPlaylistResponse: (response) => response,
     getPreferHkRelay: () => state.preferHk,
+    mobileSegment,
+    getMediaBase: () => state.base,
+    nextMediaBase: () => state.alternative,
     onProgress: () => {
       state.progress += 1;
     },
@@ -67,6 +104,174 @@ function loaderConfig() {
     highWaterMark: 131072,
   };
 }
+
+function startMobileSegment({ seeking = false } = {}) {
+  const results = [];
+  const { calls, MediaLoader } = makeHarness({
+    mobileSegment: (original) => ({
+      seeking,
+      primary: cloudflareMediaUrl(original),
+      backup: () => "https://video.example.test/api/media?url=" + encodeURIComponent(original),
+      onStart() {},
+      onEnd() {},
+      needsBackup: () => false,
+      onResult: (result) => results.push(result.first ? "primary" : "backup"),
+    }),
+  });
+  const loader = new MediaLoader({});
+  const context = { ...loadContext(), frag: { duration: 10 } };
+  loader.load(context, loaderConfig(), {
+    onProgress: () => results.push("progress"),
+    onSuccess: () => results.push("success"),
+    onAbort: () => results.push("abort"),
+    onError: () => results.push("error"),
+    onTimeout: () => results.push("timeout"),
+  });
+  const complete = (index, valid = true) => {
+    const call = calls[index];
+    const data = new Uint8Array(188 * 5).fill(valid ? 0x47 : 0).buffer;
+    call.callbacks.onSuccess({ code: 200, data }, call.loader.stats, call.context);
+  };
+  return { loader, calls, complete, results };
+}
+
+test("手机连续拖动只下载最后停留的分片，取消或销毁后不发迟到的请求", (t) => {
+  const pending = new Map();
+  t.mock.method(globalThis, "setTimeout", (fn, delay) => {
+    pending.set(fn, delay);
+    return fn;
+  });
+  t.mock.method(globalThis, "clearTimeout", (id) => pending.delete(id));
+  const first = startMobileSegment({ seeking: true });
+  first.loader.abort();
+  const second = startMobileSegment({ seeking: true });
+  second.loader.destroy();
+  const last = startMobileSegment({ seeking: true });
+  try {
+    assert.equal(pending.size, 1);
+    assert.equal(last.calls.length, 0);
+    for (const [fn, delay] of pending) {
+      assert.ok(delay > 0 && delay <= 350);
+      fn();
+    }
+    assert.deepEqual(first.results, ["abort"]);
+    assert.equal(first.calls.length + second.calls.length, 0);
+    assert.equal(last.calls.length, 1);
+    last.complete(0);
+    assert.deepEqual(last.results, ["primary", "progress", "success"]);
+  } finally {
+    last.loader.destroy();
+  }
+});
+
+test("手机主请求持续下载时不会另起备用请求抢带宽", (t) => {
+  let tick;
+  let now = 0;
+  t.mock.method(globalThis, "setInterval", (fn) => { tick = fn; return 1; });
+  t.mock.method(globalThis, "clearInterval", () => {});
+  t.mock.method(performance, "now", () => now);
+  const { loader, calls, complete, results } = startMobileSegment();
+  now = 1000;
+  calls[0].loader.stats.loaded = 300000;
+  tick();
+  now = 3000;
+  calls[0].loader.stats.loaded = 600000;
+  tick();
+  loader.segment.startBackup();
+  loader.segment.startBackup();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].loader.destroyed, undefined);
+  complete(0);
+  assert.deepEqual(results, ["primary", "progress", "success"]);
+  loader.destroy();
+});
+
+test("手机分片持续下载仍使用首字节与整段限时配置", () => {
+  const { loader, calls, complete, results } = startMobileSegment();
+  for (const { config } of calls) {
+    assert.equal(config.loadPolicy.maxTimeToFirstByteMs, 12000);
+    assert.equal(config.loadPolicy.maxLoadTimeMs, 90000);
+    assert.equal(config.loadPolicy.timeoutRetry.maxNumRetry, 0);
+  }
+  complete(0);
+  assert.deepEqual(results, ["primary", "progress", "success"]);
+  loader.destroy();
+});
+
+test("手机主请求停传后中止它并切换到备用线路", (t) => {
+  let tick;
+  let now = 0;
+  t.mock.method(globalThis, "setInterval", (fn) => { tick = fn; return 1; });
+  t.mock.method(globalThis, "clearInterval", () => {});
+  t.mock.method(performance, "now", () => now);
+  const { loader, calls, complete, results } = startMobileSegment();
+  now = 3000;
+  assert.equal(loader.segment.startBackup(), true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].loader.destroyed, true);
+  assert.notEqual(calls[0].context, calls[1].context);
+  assert.equal(calls[1].config.loadPolicy.maxLoadTimeMs, 90000);
+  now = 4000;
+  calls[1].loader.stats.loaded = 700000;
+  tick();
+  assert.equal(loader.stats.loaded, 700000);
+  complete(1);
+  assert.deepEqual(results, ["backup", "progress", "success"]);
+  assert.equal(calls[1].loader.destroyed, true);
+});
+
+test("手机分片错误页回退到备用线路，切集取消请求，双失败只上报一次", () => {
+  const bad = startMobileSegment();
+  bad.complete(0, false);
+  assert.equal(bad.calls.length, 2);
+  assert.equal(bad.calls[0].loader.destroyed, true);
+  bad.complete(1);
+  assert.deepEqual(bad.results, ["backup", "progress", "success"]);
+  const cancelled = startMobileSegment();
+  cancelled.loader.abort();
+  cancelled.complete(0);
+  assert.equal(cancelled.calls.length, 1);
+  assert.equal(cancelled.calls[0].loader.destroyed, true);
+  assert.deepEqual(cancelled.results, ["abort"]);
+  const fail = startMobileSegment();
+  fail.calls[0].callbacks.onTimeout();
+  fail.calls[1].callbacks.onError();
+  fail.calls[0].callbacks.onTimeout();
+  assert.deepEqual(fail.results, ["error"]);
+});
+
+test("手机 hls.js 优先重试实测可用的缓存入口，迟到的响应不会再次交付", () => {
+  const { MediaLoader, calls, state } = makeHarness();
+  state.base = CF_MEDIA_BASE.replace("cf-media.", "cf-media-v6.");
+  state.alternative = CF_MEDIA_BASE.replace("cf-media.", "cf-media-v4.");
+  const loader = new MediaLoader({});
+  const received = [];
+  loader.load(loadContext(), loaderConfig(), { onSuccess: (data) => received.push(data) });
+  assert.ok(calls[0].url.startsWith(state.base));
+  calls[0].callbacks.onTimeout();
+  assert.ok(calls[1].url.startsWith(state.alternative));
+  calls[0].callbacks.onSuccess("迟到的分片");
+  calls[0].callbacks.onError();
+  calls[1].callbacks.onSuccess("备用分片");
+  assert.deepEqual(received, ["备用分片"]);
+  assert.equal(calls.length, 2);
+});
+
+test("两个缓存入口均超时才请求香港，取消下载后不再重试", () => {
+  for (const abort of [true, false]) {
+    const { MediaLoader, calls, state } = makeHarness();
+    state.alternative = CF_MEDIA_BASE.replace("cf-media.", "cf-media-v4.");
+    const loader = new MediaLoader({});
+    let aborted = 0;
+    loader.load(loadContext(), loaderConfig(), { onAbort: () => { aborted += 1; } });
+    calls[0].callbacks.onTimeout();
+    if (abort) loader.abort();
+    calls[1].callbacks.onTimeout();
+    assert.equal(aborted, abort ? 1 : 0);
+    assert.equal(calls.length, abort ? 2 : 3);
+    if (!abort) assert.equal(new URL(calls[2].url).pathname, "/api/media");
+  }
+});
 
 test("欧乐 Worker HTTP Error 0 回退到 /api/media", () => {
   const { MediaLoader, calls, state } = makeHarness();

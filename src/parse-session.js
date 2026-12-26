@@ -32,7 +32,7 @@ class ParseSession {
     this.lineCount = 0;
     this.rounds = 0;
     this.running = false;
-    this.lastRoundAt = 0;
+    this.nextRoundAt = 0;
     this.metaRequested = false;
     this.metaPromise = null;
   }

@@ -2,8 +2,13 @@ name = "videoshow-cf-media"
 main = "worker.js"
 compatibility_date = "2026-12-26"
 workers_dev = false
+# 本区域的代理记录均为双栈。测速按实际连接筛选，域名后缀仅表示期望的协议。
+# cf-media-v4  A     192.0.2.0  proxied=true
+# cf-media-v6  AAAA  100::      proxied=true
 routes = [
-  { pattern = "cf-media.jiongka.dpdns.org", custom_domain = true }
+  { pattern = "cf-media.jiongka.dpdns.org", custom_domain = true },
+  { pattern = "cf-media-v4.jiongka.dpdns.org/*", zone_name = "jiongka.dpdns.org" },
+  { pattern = "cf-media-v6.jiongka.dpdns.org/*", zone_name = "jiongka.dpdns.org" }
 ]
 
 [[durable_objects.bindings]]

@@ -63,10 +63,10 @@
             <div class="channel-switch" role="group" aria-label="搜索渠道">
               <select id="search-channel" class="sr-only" aria-hidden="true" tabindex="-1">
                 <option value="api">API 渠道</option>
-                <option value="sites">视频网站</option>
+                <option value="sites" selected>视频网站</option>
               </select>
-              <button type="button" class="channel-option is-active" data-channel="api" aria-pressed="true" title="使用聚合接口检索">API 渠道</button>
-              <button type="button" class="channel-option" data-channel="sites" aria-pressed="false" title="分别访问各视频网站搜索">视频网站</button>
+              <button type="button" class="channel-option" data-channel="api" aria-pressed="false" title="使用聚合接口检索">API 渠道</button>
+              <button type="button" class="channel-option is-active" data-channel="sites" aria-pressed="true" title="分别访问各视频网站搜索">视频网站</button>
             </div>
             <button id="submit-button" type="submit">搜索 / 解析</button>
           </div>

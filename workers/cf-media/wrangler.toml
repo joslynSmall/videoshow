@@ -1,0 +1,15 @@
+name = "videoshow-cf-media"
+main = "worker.js"
+compatibility_date = "2026-12-26"
+workers_dev = false
+routes = [
+  { pattern = "cf-media.jiongka.dpdns.org", custom_domain = true }
+]
+
+[[durable_objects.bindings]]
+name = "SEGMENTS"
+class_name = "SegmentCache"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SegmentCache"]

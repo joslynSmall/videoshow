@@ -1015,6 +1015,39 @@ test("GET /api/media relays a parsed stream and rejects a missing url", async (t
   assert.equal(await response.text(), "#EXTM3U\n");
 });
 
+test("GET /api/media rewrites relative playlist URLs and strips spliced ads", async (t) => {
+  const master = "#EXTM3U\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=2602510\nindex-v1-a1.m3u8\n";
+  const media = [
+    "#EXTM3U",
+    "#EXT-X-TARGETDURATION:10",
+    ...Array.from({ length: 10 }, (_, i) => `#EXTINF:10,\nseg-${i + 1}.ts`),
+    "#EXT-X-DISCONTINUITY",
+    "#EXTINF:3,\nhttps://ads.example/ad.ts",
+    "#EXT-X-DISCONTINUITY",
+    "#EXT-X-ENDLIST",
+    "",
+  ].join("\n");
+  const bodies = [master, media];
+  const { base } = await start(t, {
+    openMediaFn: async () =>
+      new Response(bodies.shift(), {
+        status: 200,
+        headers: { "content-type": "application/vnd.apple.mpegurl" },
+      }),
+  });
+  const masterRes = await fetch(`${base}/api/media?url=${encodeURIComponent("https://cdn.example/path/master.m3u8")}`);
+  assert.equal(masterRes.status, 200);
+  const masterText = await masterRes.text();
+  assert.match(masterText, /https:\/\/cdn\.example\/path\/index-v1-a1\.m3u8/);
+
+  const mediaRes = await fetch(`${base}/api/media?url=${encodeURIComponent("https://cdn.example/path/index-v1-a1.m3u8")}`);
+  assert.equal(mediaRes.status, 200);
+  const mediaText = await mediaRes.text();
+  assert.ok(!mediaText.includes("ads.example"));
+  assert.match(mediaText, /https:\/\/cdn\.example\/path\/seg-1\.ts/);
+  assert.match(mediaText, /https:\/\/cdn\.example\/path\/seg-10\.ts/);
+});
+
 test("GET /api/health reports service status", async (t) => {
   const { base } = await start(t);
   const { response, body } = await getJson(`${base}/api/health`);
@@ -1272,6 +1305,33 @@ test("POST /api/channels requires dev password and incrementally upserts/deletes
 });
 
 
+test("a playlist with a spliced ad block is served as a cleaned snapshot", async (t) => {
+  const playlist = [
+    "#EXTM3U",
+    "#EXT-X-TARGETDURATION:10",
+    ...Array.from({ length: 5 }, (_, i) => `#EXTINF:10,\nseg-${i + 1}.ts`),
+    "#EXT-X-DISCONTINUITY",
+    "#EXTINF:3,\nhttps://ads.example/ad-1.ts",
+    "#EXTINF:3,\nhttps://ads.example/ad-2.ts",
+    "#EXT-X-DISCONTINUITY",
+    ...Array.from({ length: 5 }, (_, i) => `#EXTINF:10,\nseg-${i + 6}.ts`),
+    "#EXT-X-ENDLIST",
+    "",
+  ].join("\n");
+  const { base } = await start(t, {
+    resolve: async () => fakeResult({ provider: "spliced", playUrl: "https://media.example/video/master.m3u8" }),
+    validate: async () => ({ playlist }),
+  });
+  const result = await readResolve(base, SAMPLE);
+  const [line] = result.lines;
+  assert.equal(line.snapshot, true);
+  assert.match(line.playUrl, /^\/api\/snapshot\?/);
+  const snapshot = await fetch(base + line.playUrl, { signal: AbortSignal.timeout(5000) }).then((r) => r.text());
+  assert.ok(!snapshot.includes("ads.example"), "服务端快照已移除广告分片");
+  assert.match(snapshot, /https:\/\/media\.example\/video\/seg-1\.ts/);
+  assert.match(snapshot, /https:\/\/media\.example\/video\/seg-10\.ts/);
+});
+
 test("a failed benchmark releases the content key so an identical line gets its own chance", async (t) => {
   let benchmarked = 0;
   const { base } = await start(t, {
@@ -1304,6 +1364,50 @@ test("a failed benchmark releases the content key so an identical line gets its 
   assert.equal(benchmarked, 2);
   assert.deepEqual(result.lines.map((item) => item.provider), ["qilin"]);
   assert.equal(result.diagnostics.filter((item) => item.status === "duplicate").length, 0);
+});
+
+test("POST /api/client-log records capabilities, HLS/video errors and watchdog state", async (t) => {
+  const logs = [];
+  const { base } = await start(t, {
+    logger: {
+      info: (event, fields) => logs.push({ event, fields }),
+      warn() {},
+      error() {},
+    },
+  });
+  const events = [
+    { event: "playback.capabilities", pageHost: "www.olevod.com", provider: "olevod", episode: "第01集", mseSupported: true, managedMseSupported: false, hlsSupported: true, mseH264: true, mseH264Baseline: true, nativeHls: "maybe", hlsVersion: "1.7.3", unexpected: "drop me" },
+    { event: "playback.hls_error", pageHost: "www.olevod.com", playHost: "cloud.yuntongclouds.com", provider: "olevod", episode: "第01集", errorType: "networkError", details: "fragLoadError", fatal: true, status: 403, errorMessage: "boom", host: "cloud.yuntongclouds.com", segmentHost: "cloud.yuntongclouds.com", readyState: 1, paused: true, currentTime: 1.234, extra: "x".repeat(500) },
+    { event: "playback.video_error", pageHost: "www.olevod.com", playHost: "cloud.yuntongclouds.com", provider: "olevod", episode: "第01集", videoCode: 3, videoMessage: "decode failed", readyState: 0, networkState: 2, paused: true, currentTime: 0 },
+    { event: "playback.watchdog", pageHost: "www.olevod.com", playHost: "cloud.yuntongclouds.com", provider: "olevod", episode: "第01集", reason: "startup", readyState: 0, paused: true, currentTime: 0, blockedMs: 10000, idleMs: 10000, loaded: 12 },
+  ];
+  for (const body of events) {
+    const response = await fetch(`${base}/api/client-log`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(response.status, 200);
+  }
+  const playbackLogs = logs.filter((item) => item.event.startsWith("playback."));
+  assert.deepEqual(playbackLogs.map((item) => item.event), events.map((item) => item.event));
+  assert.equal(playbackLogs[0].fields.mseH264, true);
+  assert.equal(playbackLogs[0].fields.mseSupported, true);
+  assert.equal(playbackLogs[0].fields.hlsSupported, true);
+  assert.equal(playbackLogs[0].fields.nativeHls, "maybe");
+  assert.equal(playbackLogs[0].fields.hlsVersion, "1.7.3");
+  assert.equal("unexpected" in playbackLogs[0].fields, false);
+  assert.equal(playbackLogs[1].fields.details, "fragLoadError");
+  assert.equal(playbackLogs[1].fields.fatal, true);
+  assert.equal(playbackLogs[1].fields.status, 403);
+  assert.equal(playbackLogs[1].fields.currentTime, 1.23);
+  assert.equal("extra" in playbackLogs[1].fields, false);
+  assert.equal(playbackLogs[2].fields.videoCode, 3);
+  assert.equal(playbackLogs[2].fields.videoMessage, "decode failed");
+  assert.equal(playbackLogs[2].fields.networkState, 2);
+  assert.equal(playbackLogs[3].fields.blockedMs, 10000);
+  assert.equal(playbackLogs[3].fields.loaded, 12);
 });
 
 const OLEVOD_PAGE = "https://www.olevod.com/player/vod/2-88282-1.html";
@@ -1354,9 +1458,9 @@ test("an olevod player page streams the resolved line and records a health succe
   assert.deepEqual(result.lines.map((line) => line.provider), ["olevod"]);
   const [line] = result.lines;
   assert.equal(line.type, "m3u8");
-  assert.equal(line.playUrl, OLEVOD_MEDIA);
+  assert.match(line.playUrl, /^\/api\/snapshot\?/);
   assert.equal(line.verified, true);
-  assert.equal(line.snapshot, false);
+  assert.equal(line.snapshot, true);
   assert.equal(line.shortLived, false);
   assert.equal(health.status("olevod").today.attempts, 1);
   assert.equal(health.status("olevod").today.successes, 1);
@@ -1364,6 +1468,88 @@ test("an olevod player page streams the resolved line and records a health succe
   const channel = status.body.data.channels.find((item) => item.id === "olevod");
   assert.equal(channel.state, "active");
   assert.equal(channel.today.attempts, 1);
+});
+
+test("an olevod page skips generic HTTP and browser resolvers", async (t) => {
+  let genericCalls = 0;
+  let browserCalls = 0;
+  let httpCalls = 0;
+  const { base } = await start(t, {
+    resolve: async () => {
+      genericCalls += 1;
+      return fakeResult({ provider: "jiexi789", playUrl: "https://media.example/generic.m3u8" });
+    },
+    resolveBrowser: async () => {
+      browserCalls += 1;
+      return fakeResult({ provider: "jx-browser", playUrl: "https://media.example/browser.m3u8" });
+    },
+    resolveHttp: async () => {
+      httpCalls += 1;
+      return fakeResult({ provider: "lx", playUrl: "https://media.example/http.m3u8" });
+    },
+    httpChannels: HTTP_CHANNELS,
+    sourceChannels: withOlevodResolve(async (sourceUrl) => ({
+      sourceUrl,
+      playUrl: OLEVOD_MEDIA,
+      provider: "olevod",
+      type: "m3u8",
+      shortLived: false,
+    })),
+  });
+  const result = await readResolve(base, OLEVOD_PAGE);
+  assert.equal(genericCalls, 0);
+  assert.equal(browserCalls, 0);
+  assert.equal(httpCalls, 0);
+  assert.deepEqual(result.lines.map((line) => line.provider), ["olevod"]);
+  assert.deepEqual(result.diagnostics.map((item) => item.provider), ["olevod"]);
+});
+
+test("an olevod line is emitted before the background benchmark finishes", async (t) => {
+  const logs = [];
+  let releaseBenchmark;
+  const benchmarkGate = new Promise((resolve) => {
+    releaseBenchmark = resolve;
+  });
+  let raceCalls = 0;
+  const { base } = await start(t, {
+    logger: {
+      info: (event, fields) => logs.push({ level: "info", event, fields }),
+      warn: (event, fields) => logs.push({ level: "warn", event, fields }),
+      error: (event, fields) => logs.push({ level: "error", event, fields }),
+    },
+    race: async () => {
+      raceCalls += 1;
+      return benchmarkGate;
+    },
+    sourceChannels: withOlevodResolve(async (sourceUrl) => ({
+      sourceUrl,
+      playUrl: OLEVOD_MEDIA,
+      provider: "olevod",
+      type: "m3u8",
+      shortLived: false,
+    })),
+  });
+  t.after(() => releaseBenchmark?.({ winner: null, ranked: [] }));
+  const result = await readResolve(base, OLEVOD_PAGE);
+  const [line] = result.lines;
+  assert.equal(line.provider, "olevod");
+  assert.equal(line.verified, true);
+  assert.equal(line.unmeasured, true);
+  assert.equal(raceCalls, 1, "后台测速已启动但不阻塞 done");
+  assert.ok(logs.some((entry) => entry.event === "resolve.round"), "测速未完成时解析轮次已收尾");
+  const diagnostic = result.diagnostics.find((item) => item.provider === "olevod");
+  assert.equal(diagnostic.status, "benchmarked");
+  assert.equal(diagnostic.unmeasured, true);
+
+  releaseBenchmark({
+    winner: { provider: "olevod", playUrl: OLEVOD_MEDIA, type: "m3u8" },
+    ranked: [{ provider: "olevod", playUrl: OLEVOD_MEDIA, type: "m3u8", available: true, ttfbMs: 120, speedKBps: 800, score: 714 }],
+  });
+  await sleep(20);
+  const bench = logs.find((entry) => entry.event === "resolve.benchmark");
+  assert.ok(bench, "后台测速结束后记录 resolve.benchmark");
+  assert.equal(bench.fields.score, 714);
+  assert.equal(bench.fields.speedKBps, 800);
 });
 
 test("olevod upstream failures are recorded and put the resolver in cooldown", async (t) => {

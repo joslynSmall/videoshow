@@ -3,6 +3,7 @@ import { splitDanmakuText } from "/danmaku-text.js";
 import { createLineBook, shouldPreemptLine } from "/line-book.js";
 import { readResolveStream } from "/resolve-stream.js";
 import { createStallMonitor } from "/stall-monitor.js";
+import { createMediaLoaderClass, shouldRetryWithHkRelay } from "/media-loader.js";
 
 window.renderArtDanmaku = function renderArtDanmaku(item) {
   const el = item?.$ref;
@@ -102,10 +103,19 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     },
   };
 
+  function isMobilePlayback() {
+    try {
+      if (window.Artplayer?.utils?.isMobile) return true;
+      if (navigator.userAgentData?.mobile) return true;
+      return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || "");
+    } catch {
+      return false;
+    }
+  }
+
   function currentPlayerPreset() {
     const narrow = window.matchMedia?.("(max-width: 640px)")?.matches;
-    const mobileUa = Boolean(window.Artplayer?.utils?.isMobile);
-    return narrow || mobileUa ? PLAYER_PRESETS.mobile : PLAYER_PRESETS.desktop;
+    return narrow || isMobilePlayback() ? PLAYER_PRESETS.mobile : PLAYER_PRESETS.desktop;
   }
   const autoplayNextInput = document.querySelector("#autoplay-next");
   const autoplayToggle = autoplayNextInput?.closest(".autoplay-toggle");
@@ -368,15 +378,15 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       devHealthSummary.innerHTML = `
         <div class="health-stat-card">
           <div class="health-stat-label">活跃渠道数</div>
-          <div class="health-stat-value">${activeCount} <span style="font-size:12px;color:var(--muted)">/ ${channels.length}</span></div>
+          <div class="health-stat-value">${activeCount} <span class="health-stat-sub">/ ${channels.length}</span></div>
         </div>
         <div class="health-stat-card">
           <div class="health-stat-label">今日总调用 / 成功</div>
-          <div class="health-stat-value">${totalAttempts} <span style="font-size:12px;color:var(--accent)">/ ${totalSuccesses}</span></div>
+          <div class="health-stat-value">${totalAttempts} <span class="health-stat-sub is-accent">/ ${totalSuccesses}</span></div>
         </div>
         <div class="health-stat-card">
           <div class="health-stat-label">已熔断清理渠道</div>
-          <div class="health-stat-value" style="color:var(--danger)">${removedCount}</div>
+          <div class="health-stat-value is-danger">${removedCount}</div>
         </div>
       `;
 
@@ -455,7 +465,7 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
                 <span class="channel-state-badge ${stateClass}">${stateText}</span>
               </div>
             </div>
-            <div class="channel-item-actions" style="display:flex;gap:6px;">
+            <div class="channel-item-actions">
               ${c.state === "active"
                 ? `<button type="button" class="ghost-button mini-button danger-ghost channel-disable-btn" data-id="${safeId}">禁用</button>`
                 : `<button type="button" class="ghost-button mini-button channel-enable-btn" data-id="${safeId}">启用</button>`
@@ -589,15 +599,15 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     };
 
     try {
-      searchChannelSelect.value = localStorage.getItem(SEARCH_CHANNEL_KEY) === "sites" ? "sites" : "api";
+      searchChannelSelect.value = localStorage.getItem(SEARCH_CHANNEL_KEY) === "api" ? "api" : "sites";
     } catch {
-      searchChannelSelect.value = "api";
+      searchChannelSelect.value = "sites";
     }
     syncChannelButtons(searchChannelSelect.value);
 
     for (const btn of channelButtons) {
       btn.addEventListener("click", () => {
-        const next = btn.dataset.channel === "sites" ? "sites" : "api";
+        const next = btn.dataset.channel === "api" ? "api" : "sites";
         if (searchChannelSelect.value === next) return;
         searchChannelSelect.value = next;
         searchChannelSelect.dispatchEvent(new Event("change"));
@@ -605,7 +615,7 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     }
 
     searchChannelSelect.addEventListener("change", () => {
-      const channel = searchChannelSelect.value === "sites" ? "sites" : "api";
+      const channel = searchChannelSelect.value === "api" ? "api" : "sites";
       syncChannelButtons(channel);
       try {
         localStorage.setItem(SEARCH_CHANNEL_KEY, channel);
@@ -631,7 +641,7 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       position: "right",
       index,
       tooltip: label,
-      html: `<i class="art-icon art-icon-${name}" style="display:flex;align-items:center;justify-content:center;width:100%;height:100%"><svg viewBox="0 0 24 24" width="${iconSize}" height="${iconSize}" fill="currentColor">${svgPaths}</svg></i>`,
+      html: `<i class="art-icon art-icon-${name} seek-icon-wrap"><svg viewBox="0 0 24 24" width="${iconSize}" height="${iconSize}" fill="currentColor">${svgPaths}</svg></i>`,
       click: () => {
         if (!art || switchingLine) return;
         const duration = Number(art.duration);
@@ -999,7 +1009,12 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
   const PROXY_RELAY_TTL_MS = 5 * 60 * 1000;
 
   function playM3u8(video, url, artInstance, onFatal, onAttached) {
-    const retry = { maxNumRetry: 2, retryDelayMs: 300, maxRetryDelayMs: 1000 };
+    const mobile = isMobilePlayback();
+    const retry = mobile
+      ? { maxNumRetry: 1, retryDelayMs: 500, maxRetryDelayMs: 1500 }
+      : { maxNumRetry: 2, retryDelayMs: 300, maxRetryDelayMs: 1000 };
+    const directFirstByteMs = mobile ? 12000 : 4000;
+    const directLoadMs = mobile ? 30000 : 8000;
     artInstance.activeHlsUrl = url;
     artInstance.hls?.destroy();
     artInstance.hls = null;
@@ -1016,125 +1031,31 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       return;
     }
 
+    let preferHkRelay = false;
+    let cfFallbackRetried = false;
     const BaseLoader = window.Hls.DefaultConfig?.loader;
-    const loader = BaseLoader
-      ? class MediaLoader extends BaseLoader {
-          constructor(config) {
-            super(config);
-            this.loaderOptions = config;
-            this.fallback = null;
-          }
-
-          load(context, config, rawCallbacks) {
-            const original = context?.url;
-            const progress = () => {
-              artInstance.loadCounter = (artInstance.loadCounter || 0) + 1;
-            };
-            const tracked = {
-              ...rawCallbacks,
-              onProgress: (...args) => {
-                progress();
-                rawCallbacks.onProgress?.(...args);
-              },
-              onSuccess: (...args) => {
-                progress();
-                rawCallbacks.onSuccess?.(...args);
-              },
-            };
-            // 播放列表在交给 hls.js 之前先去掉拼接广告；分片响应不是文本，原样放行。
-            const callbacks = adFilterEnabled()
-              ? {
-                  ...tracked,
-                  onSuccess: (response, ...rest) =>
-                    tracked.onSuccess?.(filterPlaylistResponse(response, original), ...rest),
-                }
-              : tracked;
-            let crossOrigin = false;
-            let originalHost = "";
-            try {
-              if (typeof original === "string" && /^https?:\/\//i.test(original)) {
-                const parsed = new URL(original);
-                crossOrigin = parsed.origin !== location.origin;
-                originalHost = parsed.host;
-              }
-            } catch {
-              crossOrigin = false;
-            }
-            if (!crossOrigin) {
-              super.load(context, config, callbacks);
-              return;
-            }
-
-            const relayUntil = originalHost ? proxyRelayHosts.get(originalHost) || 0 : 0;
-            if (relayUntil > Date.now()) {
-              context.url = `${location.origin}/api/media?url=${encodeURIComponent(original)}`;
-              super.load(context, config, callbacks);
-              return;
-            }
-            if (relayUntil) proxyRelayHosts.delete(originalHost);
-
-            // 浏览器到源站通常是通的。先直连，超时或失败再交给本站中转。
-            let settled = false;
-            const useProxy = () => {
-              if (settled) return;
-              settled = true;
-              try {
-                this.abortInternal();
-              } catch {
-                // 直连已经结束时忽略。
-              }
-              context.url = `${location.origin}/api/media?url=${encodeURIComponent(original)}`;
-              const next = new BaseLoader(this.loaderOptions);
-              this.fallback = next;
-              next.load(context, config, {
-                ...callbacks,
-                onSuccess: (...args) => {
-                  if (originalHost) proxyRelayHosts.set(originalHost, Date.now() + PROXY_RELAY_TTL_MS);
-                  callbacks.onSuccess?.(...args);
-                },
-              });
-            };
-            const policy = config?.loadPolicy;
-            const directConfig = policy
-              ? {
-                  ...config,
-                  timeout: 4000,
-                  loadPolicy: {
-                    ...policy,
-                    maxTimeToFirstByteMs: 4000,
-                    maxLoadTimeMs: 8000,
-                    timeoutRetry: { maxNumRetry: 0, retryDelayMs: 0, maxRetryDelayMs: 0 },
-                    errorRetry: { maxNumRetry: 0, retryDelayMs: 0, maxRetryDelayMs: 0 },
-                  },
-                }
-              : config;
-            super.load(context, directConfig, {
-              onSuccess: (...args) => {
-                settled = true;
-                callbacks.onSuccess?.(...args);
-              },
-              onProgress: (...args) => callbacks.onProgress?.(...args),
-              onError: () => useProxy(),
-              onTimeout: () => useProxy(),
-            });
-          }
-
-          abort() {
-            this.fallback?.abort();
-            super.abort();
-          }
-
-          destroy() {
-            this.fallback?.destroy();
-            super.destroy();
-          }
-        }
-      : undefined;
+    const MediaLoader = BaseLoader
+      ? createMediaLoaderClass({
+          BaseLoader,
+          locationOrigin: location.origin,
+          directFirstByteMs,
+          directLoadMs,
+          proxyRelayHosts,
+          proxyRelayTtlMs: PROXY_RELAY_TTL_MS,
+          adFilterEnabled,
+          filterPlaylistResponse,
+          getPreferHkRelay: () => preferHkRelay,
+          onProgress: () => {
+            artInstance.loadCounter = (artInstance.loadCounter || 0) + 1;
+          },
+        })
+      : null;
+    const loader = MediaLoader || undefined;
     // 播放列表是起播的前提：域名不通时尽快报错，交给换线逻辑，而不是等 hls.js 默认的长超时与重试。
     const playlistPolicy = {
       default: {
-        maxTimeToFirstByteMs: 6000,
-        maxLoadTimeMs: 10000,
+        maxTimeToFirstByteMs: mobile ? 15000 : 6000,
+        maxLoadTimeMs: mobile ? 30000 : 10000,
         timeoutRetry: { maxNumRetry: 0, retryDelayMs: 0, maxRetryDelayMs: 0 },
         errorRetry: { maxNumRetry: 1, retryDelayMs: 300, maxRetryDelayMs: 1000 },
       },
@@ -1146,8 +1067,8 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       ...(loader ? { loader } : {}),
       fragLoadPolicy: {
         default: {
-          maxTimeToFirstByteMs: 8000,
-          maxLoadTimeMs: 20000,
+          maxTimeToFirstByteMs: mobile ? 20000 : 8000,
+          maxLoadTimeMs: mobile ? 90000 : 20000,
           timeoutRetry: retry,
           errorRetry: retry,
         },
@@ -1159,6 +1080,32 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
       artInstance.manifestLoaded = true;
     });
+    const hlsErrorCounts = new Map();
+    const reportHlsError = (detail, evidence = null) => {
+      const errorType = String(detail?.type || "");
+      const details = String(detail?.details || "");
+      const key = `${errorType}:${details}`;
+      const count = hlsErrorCounts.get(key) || 0;
+      if (count >= 3 || (hlsErrorCounts.size >= 20 && !hlsErrorCounts.has(key))) return;
+      hlsErrorCounts.set(key, count + 1);
+      const currentVideo = video;
+      reportPlayback("playback.hls_error", {
+        pageHost: hostOf(currentMedia?.sourceUrl || ""),
+        playHost: playHostOf(url),
+        provider: currentMedia?.provider || "",
+        episode: currentMedia?.episodeName || "",
+        errorType,
+        details,
+        fatal: Boolean(detail?.fatal),
+        status: Number.isFinite(detail?.response?.code) ? detail.response.code : 0,
+        errorMessage: String(detail?.error?.message || detail?.reason || "").slice(0, 160),
+        host: evidence?.host || playHostOf(url),
+        segmentHost: evidence?.host || "",
+        readyState: currentVideo?.readyState ?? 0,
+        paused: Boolean(currentVideo?.paused),
+        currentTime: Number.isFinite(currentVideo?.currentTime) ? currentVideo.currentTime : 0,
+      });
+    };
     hls.on(window.Hls.Events.ERROR, (_event, detail) => {
       if (artInstance.hls !== hls || artInstance.activeHlsUrl !== url) return;
       if (!detail?.fatal) {
@@ -1169,6 +1116,7 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
             host: playHostOf(url),
           }, "warn");
         }
+        reportHlsError(detail);
         return;
       }
       const evidence = hlsEvidence(detail);
@@ -1179,6 +1127,23 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
         host: playHostOf(url),
         ...(evidence.host ? { segmentHost: evidence.host } : {}),
       }, "error");
+      reportHlsError(detail, evidence);
+      if (shouldRetryWithHkRelay(detail, currentMedia?.provider, cfFallbackRetried)) {
+        cfFallbackRetried = true;
+        preferHkRelay = true;
+        devlog("欧乐 Cloudflare 线路失败，改用本站中转重试", {
+          details: detail.details,
+          status: evidence.status ?? 0,
+          host: playHostOf(url),
+        }, "warn");
+        const resumeAt = Number.isFinite(video.currentTime) && video.currentTime > 0 ? video.currentTime : -1;
+        try {
+          hls.startLoad(resumeAt);
+          return;
+        } catch {
+          // startLoad 失败时继续走原有的换线/失败处理。
+        }
+      }
       hls.destroy();
       artInstance.hls = null;
       // 播放列表（manifest/level）都取不到记为 unreachable，其余记为 fatal；
@@ -1579,9 +1544,12 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
 
         let watcher = null;
         try {
+          // 不能在这里先销毁旧 hls：hls.destroy() 会 detachMedia（移除 src 并 load()），
+          // video.currentTime 随即归零；而 Artplayer 的 switchQuality 正是用调用瞬间的
+          // currentTime 作为换源后要恢复的位置，提前销毁会让换线后从 0 重新开始。
+          // 旧实例由 playM3u8 在切到新地址时销毁；这里只置空 activeHlsUrl，
+          // 让旧实例在切换窗口内的致命错误不再被当成新线路的失败。
           instance.activeHlsUrl = null;
-          instance.hls?.destroy();
-          instance.hls = null;
           instance.type = chosen.type;
           watcher = watchSwitchProgress(instance);
           await Promise.race([
@@ -1658,6 +1626,29 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     }
   }
 
+  function collectClientCapabilities() {
+    let mseSupported = false;
+    let managedMseSupported = false;
+    let hlsSupported = false;
+    let mseH264 = false;
+    let mseH264Baseline = false;
+    let nativeHls = "";
+    let hlsVersion = "";
+    try {
+      const ms = window.MediaSource;
+      mseSupported = Boolean(ms);
+      if (ms?.isTypeSupported) {
+        mseH264 = Boolean(ms.isTypeSupported('video/mp4; codecs="avc1.4d401f,mp4a.40.2"'));
+        mseH264Baseline = Boolean(ms.isTypeSupported('video/mp4; codecs="avc1.42E01E,mp4a.40.2"'));
+      }
+    } catch {}
+    try { managedMseSupported = Boolean(window.ManagedMediaSource); } catch {}
+    try { hlsSupported = Boolean(window.Hls?.isSupported?.()); } catch {}
+    try { nativeHls = String(document.createElement("video").canPlayType("application/vnd.apple.mpegurl") || "").slice(0, 16); } catch {}
+    try { hlsVersion = typeof window.Hls?.version === "string" ? window.Hls.version.slice(0, 20) : ""; } catch {}
+    return { mseSupported, managedMseSupported, hlsSupported, mseH264, mseH264Baseline, nativeHls, hlsVersion };
+  }
+
   function reportPlayback(event, fields) {
     devlog("播放事件", { event, ...fields }, event === "playback.failed" ? "error" : "info");
     fetch("/api/client-log", {
@@ -1682,6 +1673,12 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       provider: data.provider || "",
       episode: data.episodeName || "",
     });
+    reportPlayback("playback.capabilities", {
+      pageHost: hostOf(data.sourceUrl),
+      provider: data.provider || "",
+      episode: data.episodeName || "",
+      ...collectClientCapabilities(),
+    });
 
     const wasFullscreenWeb = Boolean(art?.fullscreenWeb);
     result.hidden = false;
@@ -1705,6 +1702,7 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       sourceUrl: data.sourceUrl || input.value.trim(),
       playUrl: data.playUrl,
       type: data.type,
+      provider: data.provider || "",
       episodeName: data.episodeName || "",
       episodeIndex: typeof data.episodeIndex === "number" ? data.episodeIndex : 0,
       platforms: catalogPlayback ? (currentMedia?.platforms || []) : [],
@@ -1772,6 +1770,7 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     };
 
     const preset = currentPlayerPreset();
+    const accentTheme = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#e0a33a";
     const danmakuMountEl = preset.danmakuMount ? document.querySelector(preset.danmakuMount) : null;
     if (danmakuMountEl) danmakuMountEl.replaceChildren();
     window.Artplayer.PLAYBACK_RATE = PLAYBACK_RATES;
@@ -1808,7 +1807,7 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
         ),
       ],
       autoSize: false,
-      theme: "#e0a33a",
+      theme: accentTheme,
       customType: {
         m3u8: (video, url, artInstance) =>
           playM3u8(video, url, artInstance, (reason, evidence) => failPlayback(true, reason, evidence), () => {
@@ -1837,7 +1836,9 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     //   暂停、拖动进度条、断网都不算线路卡顿；换线后 30 秒内不因慢性卡顿再换，避免来回切。
     //
     // 不监听 waiting 事件：真实卡顿时它会高频重复派发，事件驱动要么漏判要么反复重置计时。
-    const monitor = createStallMonitor();
+    const monitor = isMobilePlayback()
+      ? createStallMonitor({ startupTimeoutMs: 45000, startupMaxMs: 180000, hardStallMs: 12000 })
+      : createStallMonitor();
     const activeArt = art;
     const stopWatchdog = () => {
       if (stallTimer) {
@@ -1869,6 +1870,20 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
           paused: current.paused,
           stalledSeconds: Math.round((decision.stalledMs ?? decision.blockedMs ?? 0) / 100) / 10,
         }, "warn");
+        reportPlayback("playback.watchdog", {
+          pageHost: hostOf(data.sourceUrl),
+          playHost: hostOf(activeArt.activeHlsUrl || data.playUrl || ""),
+          provider: data.provider || "",
+          episode: data.episodeName || "",
+          reason: decision.reason,
+          readyState: current.readyState,
+          paused: Boolean(current.paused),
+          currentTime: Number.isFinite(current.currentTime) ? current.currentTime : 0,
+          ...(Number.isFinite(decision.stalledMs) ? { stalledMs: decision.stalledMs } : {}),
+          ...(Number.isFinite(decision.blockedMs) ? { blockedMs: decision.blockedMs } : {}),
+          ...(Number.isFinite(decision.idleMs) ? { idleMs: decision.idleMs } : {}),
+          loaded: Math.round((activeArt.loadCounter || 0) + bufferedEnd(current) * 10),
+        });
         stopWatchdog();
         failPlayback(true, decision.reason);
       }, monitor.tickMs);
@@ -1962,7 +1977,20 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       setStatus("弹幕加载失败，播放不受影响。", "error");
     });
     art.on("video:error", () => {
-      failPlayback(true);
+      const currentVideo = activeArt?.video || player.querySelector("video");
+      reportPlayback("playback.video_error", {
+        pageHost: hostOf(data.sourceUrl),
+        playHost: data.line?.host || hostOf(data.playUrl),
+        provider: data.provider || "",
+        episode: data.episodeName || "",
+        videoCode: currentVideo?.error?.code ?? 0,
+        videoMessage: String(currentVideo?.error?.message || "").slice(0, 160),
+        readyState: currentVideo?.readyState ?? 0,
+        networkState: currentVideo?.networkState ?? 0,
+        paused: Boolean(currentVideo?.paused),
+        currentTime: Number.isFinite(currentVideo?.currentTime) ? currentVideo.currentTime : 0,
+      });
+      failPlayback(true, "video-error");
     });
 
     art.on("video:ended", () => {
@@ -2610,7 +2638,7 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       await parseVideoUrl(query);
     } else {
       // 轨道 B：按搜索渠道二选一
-      const channel = searchChannelSelect?.value === "sites" ? "sites" : "api";
+      const channel = searchChannelSelect?.value === "api" ? "api" : "sites";
       searchSection.hidden = true;
       searchGrid.innerHTML = "";
 

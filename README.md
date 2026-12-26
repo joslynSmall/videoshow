@@ -9,7 +9,7 @@
 - 多源并发解析：线路一通过校验和测速就通过事件流推给浏览器，第一条到达即可起播；卡顿或起播失败时自动换到下一条线路
 - HTTP 解析渠道默认启用：LX、789 页面入口、冰豆、麒麟；LX/麒麟适配播放器配置接口，789 页面入口复用内置上游，冰豆通过无头 Chrome 回退取 MP4
 - 内置 Olevod（欧乐影院）直连渠道：识别 `olevod.com` 播放页并按集解析 m3u8；接口域名可用 `OLEVOD_API_BASE` 覆盖
-- 搜索渠道二选一：`API 渠道` 只查聚合接口，`视频网站` 通过统一的来源渠道层并发查各站搜索（爱奇艺、腾讯视频、优酷、芒果TV、哔哩哔哩、欧乐影院）；选择保存在浏览器本地
+- 搜索渠道二选一（默认`视频网站`）：`API 渠道` 只查聚合接口，`视频网站` 通过统一的来源渠道层并发查各站搜索（爱奇艺、腾讯视频、优酷、芒果TV、哔哩哔哩、欧乐影院）；选择保存在浏览器本地
 - jx-browser 按媒体后缀识别 `m3u8`/`mp4`，B 站等 MP4 源不会被误当成 HLS 播放清单
 - 短时效线路快照：LX/麒麟的清单地址几秒就过期，服务端在有效期内读取一次并固化成快照，由本站提供给播放器
 - Artplayer + 官方 `artplayer-plugin-danmuku`，支持弹幕显示/隐藏、字号、速度、透明度
@@ -59,22 +59,21 @@ https://www.bilibili.com/video/BV1JP41167xK
 `data.urls[]` 生成全部集的播放页 URL。播放页形如 `/player/vod/<类型>-<视频id>-<集号>.html` 时，
 服务端用当前 Unix 秒计算 `_vv` 签名请求 `https://api.olelive.com/v1/pub/vod/detail/<id>/true`，取
 `data.urls[]` 中对应 `index` 的 m3u8 地址（接口域名可用 `OLEVOD_API_BASE` 覆盖，默认
-`https://api.olelive.com`）。它返回的是非短时效线路，仍通过服务端清单校验与测速；页面 CDN 的 CORS
-只允许 olevod 源站，浏览器播放时按既有逻辑回退到 `/api/media` 中转。弹幕优先走通用匹配（见下）：`/api/danmaku`
+`https://api.olelive.com`）。它返回的是非短时效线路：服务端通过清单校验后立即推出线路（`unmeasured: true`）并直接下发已校验的清单快照（`/api/snapshot`），测速在后台异步执行并记录 `resolve.benchmark`，不阻塞起播；页面 CDN 直连失败时浏览器按既有逻辑回退到 `/api/media` 中转，中转 m3u8 时会把相对地址改写为绝对地址并移除拼接广告块。弹幕优先走通用匹配（见下）：`/api/danmaku`
 按剧名 + 集号请求 danmu_api；缺少参数时后端通过 Olevod lookup 调 detail 接口自动补全标题、年份与集号。匹配不到或结果为空时，
 再走 Olevod 原生接口 `/api.olelive.com/v1/danmaku/list?episode=<集号>&roomId=<视频id>&roomType=vod`（同一 `_vv` 签名），
 按 `data.list[].duration/content/color/position` 归一化；原生接口返回空集合即作为权威空结果（前端显示“暂无弹幕”），
 不再回退到不支持 Olevod 页面的 dmku。
 
 **来源渠道与线路解析器分层**：`src/channels/source/` 是来源渠道层，用 `defineChannel` 在同一份定义里声明
-id/名称、页面归属（`domains` 或 `matchPageUrl`）以及可选能力 `search` / `episodes` / `resolve` / `danmaku` / `lookup`；
+id/名称、页面归属（`domains` 或 `matchPageUrl`）、可选能力 `search` / `episodes` / `resolve` / `danmaku` / `lookup`，以及 `eagerLine` / `directOnly` 开关；
 `/api/site-search`、`/api/episodes`、`/api/resolve` 的直连来源渠道与 `/api/danmaku` 都从这一个注册表派生。
 `src/channels/registry.js`、`src/channels/health.js` 与 `src/providers/` 仍只负责通用线路解析器与健康账本。
 新增来源渠道只需：在 `src/channels/source/impl/<id>.js` 用 `defineChannel` 声明能力，并在
 `src/channels/source/index.js` 加一行 import。具备 search 的渠道自动出现在“视频网站”搜索 tab；具备
 episodes 的渠道自动被 `/api/episodes` 调度；具备 resolve 的渠道只在拥有页面时创建解析器，并自动获得
 健康账本、远程停用/`/api/channels` 状态与路径探测；具备 lookup 的渠道可从页面 URL 补全剧名/年份/集号供通用弹幕匹配；具备 danmaku 的渠道在通用匹配无结果时自动接管 `/api/danmaku`（有原生能力时不再
-回退 dmku），无需修改 `server.js` 或前端。
+回退 dmku），无需修改 `server.js` 或前端。声明 `directOnly` 的渠道拥有页面时会跳过通用 HTTP 与无头浏览器渠道；`eagerLine` 让通过清单校验的线路立即出线、后台异步测速（当前欧乐启用两者）。
 
 **通用弹幕匹配**：配置 `DANMU_MATCH_BASE_URL` 后，`/api/danmaku` 会先按剧名与集号请求 danmu_api 兼容接口
 （`/api/v2/search/episodes` → `/api/v2/comment/<episodeId>?format=json`），候选剧名要求归一化后完全相等（年份相同优先），
@@ -195,15 +194,15 @@ data: {}
 
 ### 拼接广告过滤
 
-部分聚合解析渠道会把广告分片夹在两个 `#EXT-X-DISCONTINUITY` 之间拼进播放列表（例如腾讯视频 7:24 处插入 6 个来自 `askutrc5ss.com`、共约 18 秒的分片）。前端在 hls.js 拿到播放列表后、解析之前把这类块去掉，逻辑集中在 `public/ad-filter.js`（纯函数，有单元测试）。判定刻意保守，一个块要同时满足：
+部分聚合解析渠道会把广告分片夹在两个 `#EXT-X-DISCONTINUITY` 之间拼进播放列表（例如腾讯视频在正片中途插入 6 个来自 `askutrc5ss.com`、共约 18 秒的分片）。服务端在校验 m3u8 后先用同一套逻辑清理，并把净化后的绝对地址列表保存为会话快照，线路自动指向 `/api/snapshot`，因此 Safari 原生 HLS 路径也不会播放广告；前端在 hls.js 拿到列表后还会再过滤一次，逻辑集中在 `public/ad-filter.js`（纯函数，有单元测试）。判定刻意保守，一个块要同时满足：
 
 - 夹在 DISCONTINUITY 之间，且域名族（`omts.tc.qq.com` 与 `apd.tc.qq.com` 都算 `qq.com`）不同于占时长最多的那一族；
 - 时长不超过 120 秒，块内没有 `KEY` / `MAP` / `BYTERANGE`；
 - 整份列表是完整点播列表（有 `#EXT-X-ENDLIST`，不是主列表）。
 
-候选块超过 5 个，或合计超过总时长 10%，整份列表都不动。移除后会在页面开发日志写一条"广告片段已移除"，含块数、秒数、位置和广告域名。出现误判时，在浏览器控制台执行 `localStorage.setItem("videoshow.adFilter", "off")` 即可关闭。
+候选块超过 5 个，或合计超过总时长 10%，整份列表都不动。移除后会在页面开发日志写一条"广告片段已移除"，含块数、秒数、位置和广告域名。出现误判时，在浏览器控制台执行 `localStorage.setItem("videoshow.adFilter", "off")` 可关闭前端二次过滤；服务端已生成的净化快照不受该开关控制。
 
-只对 hls.js 播放有效；Safari 原生 HLS 路径拿不到播放列表，无法过滤。
+服务端已对带拼接广告的媒体播放列表生成净化快照，覆盖原生 HLS；只有主列表（`#EXT-X-STREAM-INF`）内的变体仍依赖 hls.js 客户端二次过滤。
 
 ### 渠道健康与外部配置
 

@@ -19,4 +19,6 @@ export const olevod = defineChannel({
   danmaku: loadOlevodDanmaku,
   lookup: loadOlevodLookup,
   resolveKind: "api",
+  eagerLine: true,
+  directOnly: true,
 });

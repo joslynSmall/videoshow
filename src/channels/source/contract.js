@@ -21,6 +21,7 @@ export function defineChannel(spec) {
   const {
     id, name, domains = [], matchPageUrl = null,
     search, episodes, resolve, danmaku, lookup, resolveKind = "api",
+    eagerLine = false, directOnly = false,
   } = spec;
   if (typeof id !== "string" || !ID_PATTERN.test(id)) throw new Error(`渠道 id 无效: ${String(id)}`);
   if (registry.has(id)) throw new Error(`渠道 id 重复: ${id}`);
@@ -38,6 +39,8 @@ export function defineChannel(spec) {
   if (matchPageUrl !== null && matchPageUrl !== undefined && typeof matchPageUrl !== "function") {
     throw new Error(`渠道 ${id} 的 matchPageUrl 必须是函数或 null`);
   }
+  if (typeof eagerLine !== "boolean") throw new Error(`渠道 ${id} 的 eagerLine 必须是布尔值`);
+  if (typeof directOnly !== "boolean") throw new Error(`渠道 ${id} 的 directOnly 必须是布尔值`);
   const hasSearch = typeof search === "function";
   const hasEpisodes = typeof episodes === "function";
   const hasResolve = typeof resolve === "function";
@@ -65,6 +68,8 @@ export function defineChannel(spec) {
     domains: domainList,
     matchPageUrl: matchPageUrl || null,
     resolveKind: typeof resolveKind === "string" && resolveKind ? resolveKind : "api",
+    eagerLine: eagerLine === true,
+    directOnly: directOnly === true,
     hasSearch,
     hasEpisodes,
     hasResolve,

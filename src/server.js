@@ -10,6 +10,7 @@ import { fetchDmkuDanmaku, fetchMatchedDanmaku } from "./danmaku.js";
 import { AppError } from "./errors.js";
 import { log } from "./log.js";
 import { enrichMetadata } from "./metadata.js";
+import { stripAdBlocks } from "../public/ad-filter.js";
 import { normalizeVideoUrl, resolveStream } from "./provider.js";
 import { resolveWithBrowser } from "./providers/jx-browser.js";
 import { resolveBingdouWithBrowser } from "./providers/bingdou-browser.js";
@@ -47,6 +48,14 @@ const STATIC_FILES = new Map([
     "/app.js",
     {
       file: "app.js",
+      type: "text/javascript; charset=utf-8",
+      cache: "no-cache",
+    },
+  ],
+  [
+    "/media-loader.js",
+    {
+      file: "media-loader.js",
       type: "text/javascript; charset=utf-8",
       cache: "no-cache",
     },
@@ -323,73 +332,82 @@ export function createServer({
     // 被外部配置停用的渠道不再参与解析。被健康账本摘除的渠道平时也不参与，
     // 只在到了试探时间时放回这一轮跑一次（probe），产出可用线路就自动复活。
     const resolvers = [];
+    const directChannels = directChannelsForPage(sourceUrl, { channels: sourceChannels });
+    // 声明 directOnly 的来源渠道（例如欧乐）：页面已由直连渠道稳定覆盖，
+    // 不再并发调用对这类页面基本无效的通用 HTTP / 无头浏览器渠道。
+    const directOnly = directChannels.some((channel) => channel.directOnly === true);
     // 内置渠道的在用判断：在用直接加入；被摘除则看是否轮到试探。
     const admit = (id) => {
       if (registry.isActive(id)) return { probe: false };
       if (registry.isRemoved(id) && registry.claimProbe(id)) return { probe: true };
       return null;
     };
-    const jiexi = admit("jiexi789");
-    if (jiexi) {
-      // kind 用于日志区分渠道实现方式，由服务端定义，前端不做硬编码推断。
-      resolvers.push({ id: "jiexi789", kind: "api", probe: jiexi.probe, run: () => resolve(sourceUrl) });
-    }
-    const jxBrowser = config.enableBrowserProvider && resolveBrowser ? admit("jx-browser") : null;
-    if (jxBrowser) {
-      resolvers.push({
-        id: "jx-browser",
-        kind: "browser",
-        probe: jxBrowser.probe,
-        run: () => resolveBrowser(sourceUrl, config.requestTimeoutMs),
-      });
+    if (!directOnly) {
+      const jiexi = admit("jiexi789");
+      if (jiexi) {
+        // kind 用于日志区分渠道实现方式，由服务端定义，前端不做硬编码推断。
+        resolvers.push({ id: "jiexi789", kind: "api", probe: jiexi.probe, run: () => resolve(sourceUrl) });
+      }
+      const jxBrowser = config.enableBrowserProvider && resolveBrowser ? admit("jx-browser") : null;
+      if (jxBrowser) {
+        resolvers.push({
+          id: "jx-browser",
+          kind: "browser",
+          probe: jxBrowser.probe,
+          run: () => resolveBrowser(sourceUrl, config.requestTimeoutMs),
+        });
+      }
     }
     // 带 resolve 能力的来源渠道只在拥有当前页面时才创建解析器；非归属页面不调用、不记健康账本。
-    for (const channel of directChannelsForPage(sourceUrl, { channels: sourceChannels })) {
+    for (const channel of directChannels) {
       const entry = admit(channel.id);
       if (!entry) continue;
       resolvers.push({
         id: channel.id,
         kind: channel.resolveKind || "api",
         probe: entry.probe,
+        eager: channel.eagerLine === true,
         run: () => channel.resolve(sourceUrl, { timeoutMs: config.requestTimeoutMs, now }),
       });
     }
-    if (config.enableBrowserProvider && resolveBrowser) {
-      // 内置与外部配置的 browser 渠道统一调度；两者都带 endpoint，
-      // jx-browser 走 jx.1ljx.com（产出 png.ruyijx.com），
-      // 备用入口走 bfq.txnp.cn（产出 vv.iisfu.top），不同 CDN 可互为备份。
-      const browsers = [
-        ...registry.browserChannels().map((b) => ({ b, probe: false })),
-        ...registry.removedBrowserChannels().filter((b) => registry.claimProbe(b.id)).map((b) => ({ b, probe: true })),
+    if (!directOnly) {
+      if (config.enableBrowserProvider && resolveBrowser) {
+        // 内置与外部配置的 browser 渠道统一调度；两者都带 endpoint，
+        // jx-browser 走 jx.1ljx.com（产出 png.ruyijx.com），
+        // 备用入口走 bfq.txnp.cn（产出 vv.iisfu.top），不同 CDN 可互为备份。
+        const browsers = [
+          ...registry.browserChannels().map((b) => ({ b, probe: false })),
+          ...registry.removedBrowserChannels().filter((b) => registry.claimProbe(b.id)).map((b) => ({ b, probe: true })),
+        ];
+        for (const { b, probe } of browsers) {
+          resolvers.push({
+            id: b.id,
+            kind: "browser",
+            probe,
+            run: () => resolveBrowser(sourceUrl, config.requestTimeoutMs, {
+              endpoint: b.endpoint,
+              provider: b.id,
+            }),
+          });
+        }
+      }
+      const httpEntries = [
+        ...registry.httpChannels().map((channel) => ({ channel, probe: false })),
+        ...registry.removedHttpChannels().filter((channel) => registry.claimProbe(channel.id)).map((channel) => ({ channel, probe: true })),
       ];
-      for (const { b, probe } of browsers) {
+      for (const { channel, probe } of httpEntries) {
         resolvers.push({
-          id: b.id,
-          kind: "browser",
+          id: channel.id,
+          kind: "http-api",
+          // 试探必须真的跑一次才有结论，不能被“已有可用线路”跳过，所以不走备用队列。
+          fallback: !probe && channel.fallback === true,
           probe,
-          run: () => resolveBrowser(sourceUrl, config.requestTimeoutMs, {
-            endpoint: b.endpoint,
-            provider: b.id,
+          run: () => resolveHttp(channel, sourceUrl, {
+            timeoutMs: config.httpProviderTimeoutMs,
+            resolveBrowserPage: resolveBingdou,
           }),
         });
       }
-    }
-    const httpEntries = [
-      ...registry.httpChannels().map((channel) => ({ channel, probe: false })),
-      ...registry.removedHttpChannels().filter((channel) => registry.claimProbe(channel.id)).map((channel) => ({ channel, probe: true })),
-    ];
-    for (const { channel, probe } of httpEntries) {
-      resolvers.push({
-        id: channel.id,
-        kind: "http-api",
-        // 试探必须真的跑一次才有结论，不能被“已有可用线路”跳过，所以不走备用队列。
-        fallback: !probe && channel.fallback === true,
-        probe,
-        run: () => resolveHttp(channel, sourceUrl, {
-          timeoutMs: config.httpProviderTimeoutMs,
-          resolveBrowserPage: resolveBingdou,
-        }),
-      });
     }
     return resolvers;
   }
@@ -529,7 +547,19 @@ export function createServer({
         candidate = { ...result, type, stream };
         if (type === "m3u8" && typeof stream?.playlist === "string") {
           key = lineKey(hostOf(result.playUrl), stream.playlist, result.playUrl);
-          if (result.shortLived) snapshotText = absolutizePlaylist(stream.playlist, result.playUrl);
+          const cleaned = stripAdBlocks(stream.playlist, result.playUrl);
+          if (cleaned.removed.length > 0) {
+            // 拼接广告在服务端就去掉，并用快照提供给所有浏览器（含无法走前端过滤的原生 HLS）。
+            snapshotText = absolutizePlaylist(cleaned.text, result.playUrl);
+            logger.info("playlist.ads_removed", {
+              provider: result.provider,
+              playHost: hostOf(result.playUrl),
+              removed: cleaned.removed,
+            });
+          } else if (result.shortLived || item.eager) {
+            // eager 线路（欧乐）直接下发已校验清单快照，避免客户端再向 CDN 取 master 失败。
+            snapshotText = absolutizePlaylist(stream.playlist, result.playUrl);
+          }
         }
         if (key) {
           if (session.seenKeys.has(key)) {
@@ -545,6 +575,58 @@ export function createServer({
         finish("rejected", { code: err?.code, message: err?.message, detail: err?.detail });
         logger.warn("stream.rejected", { provider: item.id, message: err?.message, detail: err?.detail });
         return null;
+      }
+
+      if (item.eager) {
+        // 校验已通过：立即出线不阻塞起播，测速放到后台记录结果。
+        const line = emitLine(candidate, item, {
+          verified: true,
+          key: key ?? candidate.playUrl,
+          snapshotText,
+          unmeasured: true,
+        });
+        finish("benchmarked", {
+          type: candidate.type,
+          available: true,
+          verified: true,
+          shortLived: candidate.shortLived === true,
+          unmeasured: true,
+          message: "校验通过，已先出线；后台测速中",
+        });
+        void (async () => {
+          try {
+            const result = await race([candidate], {
+              probeSingle: true,
+              timeoutMs: config.benchmarkTimeoutMs,
+            });
+            const single = result?.ranked?.[0];
+            if (result?.winner && single) {
+              logger.info("resolve.benchmark", {
+                provider: candidate.provider,
+                playHost: hostOf(candidate.playUrl),
+                ttfbMs: single.ttfbMs ?? null,
+                speedKBps: single.speedKBps ?? 0,
+                score: single.score ?? 0,
+                unmeasured: single.unmeasured === true,
+                round,
+              });
+            } else {
+              const reason = single?.error || (single?.status ? `HTTP ${single.status}` : "");
+              logger.warn("resolve.benchmark_failed", {
+                provider: candidate.provider,
+                message: reason || "测速未通过",
+                round,
+              });
+            }
+          } catch (err) {
+            logger.warn("resolve.benchmark_failed", {
+              provider: candidate.provider,
+              message: err?.message,
+              round,
+            });
+          }
+        })();
+        return line;
       }
 
       let raceResult;
@@ -871,22 +953,47 @@ export function createServer({
     const target = requestUrl.searchParams.get("url") || "";
     const startedAt = Date.now();
     const response = await openMediaFn(target, req.headers);
+    const contentType = response.headers.get("content-type") || "application/octet-stream";
     const headers = {
-      "content-type": response.headers.get("content-type") || "application/octet-stream",
+      "content-type": contentType,
       "cache-control": "no-store",
     };
     for (const name of ["content-length", "content-range", "accept-ranges"]) {
       const value = response.headers.get(name);
       if (value) headers[name] = value;
     }
+    let buffered = null;
+    const looksLikePlaylist = /mpegurl/i.test(contentType) || /\.m3u8(?:$|[?#])/i.test(target);
+    if (req.method !== "HEAD" && response.status === 200 && response.body && looksLikePlaylist) {
+      const raw = Buffer.from(await response.arrayBuffer());
+      let out = raw;
+      const text = raw.toString("utf8");
+      if (text.trimStart().startsWith("#EXTM3U")) {
+        const cleaned = stripAdBlocks(text, target);
+        const rewritten = absolutizePlaylist(cleaned.removed.length ? cleaned.text : text, target);
+        if (rewritten !== text) out = Buffer.from(rewritten, "utf8");
+      }
+      buffered = out;
+      headers["content-length"] = String(out.byteLength);
+      delete headers["content-range"];
+    }
     res.writeHead(response.status, headers);
     logger.info("media.fetch", {
       host: hostOf(target),
       status: response.status,
-      type: response.headers.get("content-type") || "",
+      type: contentType,
       ms: Date.now() - startedAt,
+      ...(buffered && buffered !== null ? { playlist: true } : {}),
     });
-    if (!response.body || req.method === "HEAD") {
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    if (buffered) {
+      res.end(buffered);
+      return;
+    }
+    if (!response.body) {
       res.end();
       return;
     }
@@ -917,16 +1024,37 @@ export function createServer({
       "playback.switch",
       "playback.failed",
       "playback.recover",
+      "playback.capabilities",
+      "playback.hls_error",
+      "playback.video_error",
+      "playback.watchdog",
     ]);
     if (!allowed.has(event)) {
       throw new AppError("BAD_REQUEST", 400, "未知的日志事件");
     }
     const fields = {};
-    for (const key of ["pageHost", "playHost", "fromHost", "toHost", "episode", "provider", "reason"]) {
+    for (const key of [
+      "pageHost", "playHost", "fromHost", "toHost", "episode", "provider", "reason",
+      "errorType", "details", "errorMessage", "videoMessage", "host", "segmentHost",
+      "nativeHls", "hlsVersion",
+    ]) {
       const value = body[key];
-      if (typeof value === "string" && value) fields[key] = value.slice(0, 160);
+      if (typeof value === "string" && value) fields[key] = value.slice(0, 200);
     }
-    if (Number.isFinite(body?.continueAt)) fields.continueAt = Math.round(body.continueAt);
+    for (const key of [
+      "continueAt", "readyState", "networkState", "currentTime", "stalledMs",
+      "blockedMs", "idleMs", "loaded", "status", "videoCode",
+    ]) {
+      const value = body[key];
+      if (!Number.isFinite(value)) continue;
+      fields[key] = key === "currentTime" ? Math.round(value * 100) / 100 : Math.round(value);
+    }
+    for (const key of [
+      "paused", "fatal", "mseSupported", "managedMseSupported", "hlsSupported",
+      "mseH264", "mseH264Baseline",
+    ]) {
+      if (typeof body[key] === "boolean") fields[key] = body[key];
+    }
     logger.info(event, fields);
     sendJson(res, 200, { ok: true });
   }

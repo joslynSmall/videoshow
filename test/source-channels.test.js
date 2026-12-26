@@ -37,6 +37,8 @@ test("channelForPage resolves ownership by domains or matchPageUrl", () => {
   assert.equal(channelForPage("https://www.olevod.com/search?q=x"), null);
   assert.equal(channelForPage("https://www.example.com/x"), null);
   assert.equal(channelForPage(""), null);
+  assert.equal(getChannel("olevod").eagerLine, true);
+  assert.equal(getChannel("olevod").directOnly, true);
 });
 
 test("defineChannel validates capabilities and ownership", () => {
@@ -56,6 +58,13 @@ test("defineChannel validates capabilities and ownership", () => {
   assert.equal(channel.hasDanmaku, false);
   assert.equal(channel.hasLookup, false);
   assert.equal(channel.resolveKind, "api");
+  assert.equal(channel.eagerLine, false);
+  assert.equal(channel.directOnly, false);
+  assert.throws(() => defineChannel({ ...good, id: "test-bad-eager", eagerLine: "yes" }), /eagerLine 必须是布尔值/);
+  assert.throws(() => defineChannel({ ...good, id: "test-bad-direct", directOnly: 1 }), /directOnly 必须是布尔值/);
+  const eager = defineChannel({ ...good, id: "test-eager", eagerLine: true, directOnly: true });
+  assert.equal(eager.eagerLine, true);
+  assert.equal(eager.directOnly, true);
   assert.equal(getChannel("test-valid"), channel);
   assert.equal(channel.owns("https://www.test.example/video/1"), true);
   assert.equal(channel.owns("https://test.example/video/1"), true);

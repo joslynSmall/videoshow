@@ -2,8 +2,10 @@ import { stripAdBlocks } from "/ad-filter.js";
 import { splitDanmakuText } from "/danmaku-text.js";
 import { createLineBook, shouldPreemptLine } from "/line-book.js";
 import { readResolveStream } from "/resolve-stream.js";
-import { createStallMonitor } from "/stall-monitor.js";
-import { createMediaLoaderClass, shouldRetryWithHkRelay } from "/media-loader.js";
+import { createStallMonitor, needsBackupSegment } from "/stall-monitor.js";
+import { cloudflareMediaUrl, createMediaLoaderClass, retryNativeRelay, shouldRetryWithHkRelay } from "/media-loader.js";
+import { clearMediaPreference, createMediaRoute } from "/media-route.js";
+import { filterSiteSearchSites, isOlevodAccessAllowed, isOlevodVideoUrl } from "/olevod-access.js";
 
 window.renderArtDanmaku = function renderArtDanmaku(item) {
   const el = item?.$ref;
@@ -59,11 +61,16 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
   const searchGrid = document.querySelector("#search-grid");
   const searchChannelSelect = document.querySelector("#search-channel");
   const SEARCH_CHANNEL_KEY = "videoshow_search_channel_v1";
+  const SITE_SEARCH_CACHE_KEY = "videoshow_site_search_cache_v1";
+  const SITE_SEARCH_CACHE_LIMIT = 8;
   const searchCount = document.querySelector("#search-count");
-  const siteSearchModal = document.querySelector("#site-search-modal");
+  const siteSearchPage = document.querySelector("#site-search-page");
+  const siteSearchHeading = document.querySelector("#site-search-heading");
+  const siteSearchSummary = document.querySelector("#site-search-summary");
   const siteSearchTabs = document.querySelector("#site-search-tabs");
   const siteSearchList = document.querySelector("#site-search-list");
   const closeSiteSearchBtn = document.querySelector("#close-site-search");
+  const resultBackSearchBtn = document.querySelector("#result-back-search");
 
   const loadingOverlay = document.querySelector("#loading-overlay");
   const loadingText = document.querySelector("#loading-text");
@@ -117,6 +124,35 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     const narrow = window.matchMedia?.("(max-width: 640px)")?.matches;
     return narrow || isMobilePlayback() ? PLAYER_PRESETS.mobile : PLAYER_PRESETS.desktop;
   }
+
+  function isQuarkBrowser() {
+    try {
+      return /Quark\//i.test(navigator.userAgent || "");
+    } catch {
+      return false;
+    }
+  }
+
+  // Artplayer 默认只设置 playsInline / webkit-playsinline 属性，
+  // 夸克、UC 等接管原生视频的内核还会读取原始 HTML 属性（尤其 X5 同层播放属性）。
+  // 在 set 播放地址之前补齐，尽量让弹幕层留在视频上层。
+  function applyInlineVideoAttrs(video) {
+    if (!video || typeof video.setAttribute !== "function") return;
+    const attrs = {
+      playsinline: "true",
+      "webkit-playsinline": "true",
+    };
+    if (isQuarkBrowser()) {
+      attrs["x5-playsinline"] = "true";
+      attrs["x5-video-player-type"] = "h5";
+      attrs["x5-video-orientation"] = "portrait";
+    }
+    for (const [name, value] of Object.entries(attrs)) {
+      try {
+        video.setAttribute(name, value);
+      } catch {}
+    }
+  }
   const autoplayNextInput = document.querySelector("#autoplay-next");
   const autoplayToggle = autoplayNextInput?.closest(".autoplay-toggle");
   const AUTOPLAY_NEXT_KEY = "videoshow_autoplay_next_v1";
@@ -140,6 +176,12 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
   const LATE_LINE_WAIT_MS = 30000;
   // 当前解析会话：线路簿、事件流游标、标题等；换集或重新解析时关闭。
   let activeSession = null;
+  // 视图栈：home / api / site / player。site 搜索结果按关键词缓存在 sessionStorage，返回时直接恢复。
+  const siteSearchCaches = new Map();
+  let currentView = "home";
+  let activeSiteSearchKeyword = "";
+  let navigationEpoch = 0;
+  let loadingRequestId = 0;
 
   const devModal = document.querySelector("#dev-modal");
   const devConsoleToggle = document.querySelector("#dev-console-toggle");
@@ -588,16 +630,23 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     });
   }
 
-  if (searchChannelSelect) {
-    const channelButtons = Array.from(document.querySelectorAll(".channel-option"));
-    const syncChannelButtons = (value) => {
-      for (const btn of channelButtons) {
-        const active = btn.dataset.channel === value;
-        btn.classList.toggle("is-active", active);
-        btn.setAttribute("aria-pressed", String(active));
-      }
-    };
+  const channelButtons = Array.from(document.querySelectorAll(".channel-option"));
+  function syncChannelButtons(value) {
+    for (const btn of channelButtons) {
+      const active = btn.dataset.channel === value;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+  }
 
+  function reflectSearchChannel(channel) {
+    if (!searchChannelSelect) return;
+    const value = channel === "api" ? "api" : "sites";
+    searchChannelSelect.value = value;
+    syncChannelButtons(value);
+  }
+
+  if (searchChannelSelect) {
     try {
       searchChannelSelect.value = localStorage.getItem(SEARCH_CHANNEL_KEY) === "api" ? "api" : "sites";
     } catch {
@@ -924,6 +973,7 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     submit.textContent = loading ? "解析中…" : "搜索 / 解析";
     form.setAttribute("aria-busy", String(loading));
     if (loadingOverlay) {
+      loadingOverlay.classList.remove("loading-preview");
       if (loading) {
         if (loadingText && message) loadingText.textContent = message;
         loadingOverlay.hidden = false;
@@ -931,6 +981,75 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
         loadingOverlay.hidden = true;
       }
     }
+  }
+
+  // 每个异步流程持有自己的 loading id：旧请求晚到不能把新请求的遮罩关掉。
+  function beginLoading(message) {
+    const id = ++loadingRequestId;
+    setLoading(true, message);
+    return id;
+  }
+
+  function endLoading(id) {
+    if (id !== loadingRequestId) return;
+    loadingRequestId += 1;
+    setLoading(false);
+  }
+
+  function cancelLoading() {
+    clearSubmitPreview();
+    loadingRequestId += 1;
+    setLoading(false);
+  }
+
+  // 移动端浏览器/输入法可能延迟 submit 事件；在按下按钮的 pointerdown 阶段就先给出
+  // 遮罩与按钮反馈，同时保持按钮可点击（预览层 pointer-events:none），避免点击被遮罩吞掉。
+  let submitPreviewActive = false;
+  let submitPreviewTimer = 0;
+
+  function searchLoadingMessage(query) {
+    if (isUrl(query)) return "正在解析视频链接，请稍候…";
+    const channel = searchChannelSelect?.value === "api" ? "api" : "sites";
+    return channel === "sites"
+      ? `正在通过视频网站搜索《${query}》，请稍候…`
+      : `正在通过 API 渠道搜索《${query}》，请稍候…`;
+  }
+
+  function clearSubmitPreview() {
+    submitPreviewActive = false;
+    if (submitPreviewTimer) {
+      window.clearTimeout(submitPreviewTimer);
+      submitPreviewTimer = 0;
+    }
+  }
+
+  function cancelSubmitPreview() {
+    if (!submitPreviewActive) return;
+    clearSubmitPreview();
+    if (!submit.disabled) {
+      submit.textContent = "搜索 / 解析";
+      form.setAttribute("aria-busy", "false");
+      if (loadingOverlay) {
+        loadingOverlay.classList.remove("loading-preview");
+        loadingOverlay.hidden = true;
+      }
+    }
+  }
+
+  function previewSubmitLoading() {
+    if (submitPreviewActive || submit.disabled) return;
+    const query = input.value.trim();
+    if (!query) return;
+    submitPreviewActive = true;
+    submit.textContent = "解析中…";
+    form.setAttribute("aria-busy", "true");
+    if (loadingOverlay) {
+      loadingOverlay.classList.add("loading-preview");
+      if (loadingText) loadingText.textContent = searchLoadingMessage(query);
+      loadingOverlay.hidden = false;
+    }
+    if (submitPreviewTimer) window.clearTimeout(submitPreviewTimer);
+    submitPreviewTimer = window.setTimeout(cancelSubmitPreview, 5000);
   }
 
   function formatExpiry(value) {
@@ -1007,8 +1126,44 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
 
   const proxyRelayHosts = new Map();
   const PROXY_RELAY_TTL_MS = 5 * 60 * 1000;
+  let networkType = navigator.connection?.type;
+  navigator.connection?.addEventListener?.("change", () => {
+    if (networkType === navigator.connection.type) return;
+    networkType = navigator.connection.type;
+    clearMediaPreference();
+    art?.mediaRoute?.cancel();
+  });
 
-  function playM3u8(video, url, artInstance, onFatal, onAttached) {
+  // 无 MSE 的设备只能走原生 HLS；欧乐 CDN 在大陆直连会 403。
+  // 优先走 Cloudflare Worker 的 proxy 模式（与 MSE 路径同一边缘缓存），
+  // 起播超时、持续断流或媒体错误时，同一线路可回退到本站中转一次。
+  function nativePlaybackPlan(original, line, base) {
+    if (line?.provider !== "olevod") return { primary: original, fallback: "" };
+    let fallback = "";
+    if (line.relayUrl?.startsWith("/api/media?")) {
+      fallback = location.origin + line.relayUrl;
+    } else {
+      // 兼容仅下发快照地址的旧解析会话。
+      const parsed = new URL(original, location.origin);
+      if (parsed.origin === location.origin && parsed.pathname === "/api/snapshot") {
+        parsed.searchParams.set("proxy", "1");
+        fallback = parsed.toString();
+      }
+    }
+    if (!fallback) {
+      fallback = `${location.origin}/api/media?url=${encodeURIComponent(original)}&proxy=1`;
+    }
+    return { primary: `${cloudflareMediaUrl(original, base)}&proxy=1`, fallback };
+  }
+
+  function playM3u8(video, url, artInstance, line, onFatal, onAttached) {
+    // Artplayer 在媒体错误后会延迟重连原地址，避免覆盖已启动的备用中转。
+    if (artInstance.nativeRelay?.original === url && artInstance.nativeRelay.retried) return;
+    artInstance.nativeRelay?.cancel?.();
+    artInstance.nativeRelay = null;
+    artInstance.mediaRoute?.cancel();
+    artInstance.mediaRoute = null;
+    artInstance.retryHlsRoute = null;
     const mobile = isMobilePlayback();
     const retry = mobile
       ? { maxNumRetry: 1, retryDelayMs: 500, maxRetryDelayMs: 1500 }
@@ -1022,17 +1177,89 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     artInstance.loadCounter = 0;
     artInstance.manifestLoaded = false;
     onAttached?.();
+    if (mobile && line?.provider === "olevod" && line.snapshot && line.verified &&
+        url.startsWith(location.origin + "/api/snapshot?")) {
+      artInstance.mediaRoute = createMediaRoute(url, video, (decision) => {
+        if (art !== artInstance || artInstance.activeHlsUrl !== url) return;
+        reportPlayback("playback.route", {
+          provider: line.provider,
+          episode: currentMedia?.episodeName || "",
+          fromHost: hostOf(route.base),
+          toHost: hostOf(decision.preferred?.base),
+          reason: decision.timedOut ? "probe-timeout" : decision.results.length ? "measured" : "no-sample",
+          samples: decision.results.map((r) => ({
+            host: hostOf(r.base), family: r.family, speedKBps: Math.round(r.bytesPerSecond / 1024),
+          })),
+        });
+        // hls.js 从下一个分片开始走优选入口。原生播放已出画面时等待实际断流再换清单。
+        if (!decision.alternative || decision.preferred !== decision.alternative) return;
+        if (artInstance.hls) {
+          route.advance();
+        } else if (!decision.active && video.readyState < 2 && !video.seeking && !video.paused) {
+          artInstance.tryNativeRelay?.(video, "slow-download");
+        }
+      });
+    }
+    const route = artInstance.mediaRoute;
     if (!window.Hls?.isSupported()) {
       if (video.canPlayType("application/vnd.apple.mpegurl")) {
-        video.src = url;
+        const plan = nativePlaybackPlan(url, line, route?.base);
+        if (plan.fallback) artInstance.nativeRelay = { original: url, ...plan, retried: false, usingHk: false };
+        video.src = plan.primary;
         return;
       }
       onFatal?.("fatal", { kind: "media" });
       return;
     }
 
+    // 备用中转只优先一段时间：本站到国内手机通常更慢，固定粘滞会把播放一直拖在慢线路上。
+    const HK_RELAY_STICKY_MS = 30_000;
     let preferHkRelay = false;
+    let preferHkUntil = 0;
     let cfFallbackRetried = false;
+    const hkRelayPreferred = () => preferHkRelay && Date.now() < preferHkUntil;
+    const setHkRelayPreferred = (value) => {
+      preferHkRelay = Boolean(value);
+      preferHkUntil = preferHkRelay ? Date.now() + HK_RELAY_STICKY_MS : 0;
+    };
+    const mobileSegment = (original, fragment) => {
+      const cfUrl = cloudflareMediaUrl(original, route.base || undefined);
+      const hkUrl = `${location.origin}/api/media?url=${encodeURIComponent(original)}`;
+      const primary = hkRelayPreferred() ? hkUrl : cfUrl;
+      return {
+        primary,
+        seeking: video.seeking && video.readyState < 2,
+        onStart(segment) {
+          artInstance.pendingSegment = segment;
+        },
+        onEnd(segment) {
+          if (artInstance.pendingSegment === segment) artInstance.pendingSegment = null;
+        },
+        backup() {
+          if (primary === hkUrl) return cfUrl;
+          if (route.base && cloudflareMediaUrl(original, route.base) !== primary) {
+            return cloudflareMediaUrl(original, route.base);
+          }
+          return route.alternative ? cloudflareMediaUrl(original, route.alternative) : hkUrl;
+        },
+        needsBackup: (stats, duration, elapsed) =>
+          navigator.onLine !== false && needsBackupSegment(video, stats, duration, elapsed, fragment?.start),
+        onResult({ url: winner, first, elapsedMs, bytes, backupStarted, backupAfterMs }) {
+          if (!backupStarted || art !== artInstance || artInstance.activeHlsUrl !== url) return;
+          if (!first) {
+            setHkRelayPreferred(winner === hkUrl);
+            if (route.alternative && winner === cloudflareMediaUrl(original, route.alternative)) route.advance();
+          }
+          reportPlayback("playback.recover", {
+            provider: line.provider, episode: currentMedia?.episodeName || "",
+            reason: first ? "segment-primary" : "segment-backup",
+            fromHost: hostOf(primary), toHost: hostOf(winner),
+            loaded: bytes, currentTime: video.currentTime,
+            details: `segmentMs=${elapsedMs} backupAfterMs=${backupAfterMs}`,
+          });
+        },
+      };
+    };
     const BaseLoader = window.Hls.DefaultConfig?.loader;
     const MediaLoader = BaseLoader
       ? createMediaLoaderClass({
@@ -1044,7 +1271,14 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
           proxyRelayTtlMs: PROXY_RELAY_TTL_MS,
           adFilterEnabled,
           filterPlaylistResponse,
-          getPreferHkRelay: () => preferHkRelay,
+          getPreferHkRelay: () => hkRelayPreferred(),
+          getMediaBase: () => route?.base,
+          mobileSegment: route ? mobileSegment : null,
+          nextMediaBase: (initial) => {
+            if (!route?.base) return null;
+            if (route.base !== initial) return route.base;
+            return route.alternative && route.advance();
+          },
           onProgress: () => {
             artInstance.loadCounter = (artInstance.loadCounter || 0) + 1;
           },
@@ -1075,6 +1309,32 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       },
     });
     artInstance.hls = hls;
+    if (route) {
+      artInstance.retryHlsRoute = (reason) => {
+        const segment = artInstance.pendingSegment;
+        if (segment && (reason === "hard" || reason === "startup")) {
+          segment.startBackup();
+          return true;
+        }
+        if (hkRelayPreferred() || artInstance.hls !== hls) return false;
+        const fromHost = hostOf(route.base);
+        const next = route.advance();
+        setHkRelayPreferred(!next);
+        cfFallbackRetried = !next;
+        const continueAt = video.currentTime || 0;
+        try {
+          hls.stopLoad();
+          hls.startLoad(continueAt || -1);
+        } catch {
+          return false;
+        }
+        reportPlayback("playback.recover", {
+          provider: line.provider, episode: currentMedia?.episodeName || "", reason, continueAt,
+          fromHost, toHost: next ? hostOf(next) : location.host,
+        });
+        return true;
+      };
+    }
     hls.loadSource(url);
     hls.attachMedia(video);
     hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
@@ -1109,6 +1369,11 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     hls.on(window.Hls.Events.ERROR, (_event, detail) => {
       if (artInstance.hls !== hls || artInstance.activeHlsUrl !== url) return;
       if (!detail?.fatal) {
+        // hls.js 微调播放位置时会短暂进入 seeking，已确认的缓冲耗尽可直接启动备用请求。
+        if (detail?.details === "bufferStalledError" && !video.paused && !video.seeking &&
+            !video.ended && navigator.onLine !== false) {
+          artInstance.pendingSegment?.startBackup();
+        }
         if (detail?.type === "networkError") {
           devlog("HLS 网络错误", {
             details: detail.details,
@@ -1128,9 +1393,13 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
         ...(evidence.host ? { segmentHost: evidence.host } : {}),
       }, "error");
       reportHlsError(detail, evidence);
+      if (detail.type === "networkError" && artInstance.retryHlsRoute?.("network-error")) {
+        resumeWatchdog?.();
+        return;
+      }
       if (shouldRetryWithHkRelay(detail, currentMedia?.provider, cfFallbackRetried)) {
         cfFallbackRetried = true;
-        preferHkRelay = true;
+        setHkRelayPreferred(true);
         devlog("欧乐 Cloudflare 线路失败，改用本站中转重试", {
           details: detail.details,
           status: evidence.status ?? 0,
@@ -1375,7 +1644,10 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     });
   }
 
-  function resolveLines(url) {
+  async function resolveLines(url) {
+    if (isOlevodVideoUrl(url) && !(await isOlevodAccessAllowed())) {
+      throw new Error("当前网络速度不足，欧乐线路无法流畅播放，请切换 Wi-Fi 或代理后重试。");
+    }
     return openSession(url, {
       onSlow: () => {
         if (loadingText) loadingText.textContent = "暂未找到可用线路，仍在继续尝试，请稍候…";
@@ -1658,7 +1930,51 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     }).catch(() => {});
   }
 
-  function showResult(data) {
+  let pendingResultShow = null;
+  let playerAssetsTimer = 0;
+
+  function playerAssetsReady() {
+    return Boolean(window.Artplayer && window.artplayerPluginDanmuku && window.Hls);
+  }
+
+  // 应用初始化不再等待 hls.js/Artplayer 下载；真正播放前再等待这些播放器库就绪。
+  function showResult(data, options = {}) {
+    if (playerAssetsReady()) {
+      pendingResultShow = null;
+      renderResultNow(data, options);
+      return;
+    }
+    const requestEpoch = navigationEpoch;
+    pendingResultShow = { data, options, epoch: requestEpoch };
+    beginLoading("正在加载播放器组件，请稍候…");
+    if (playerAssetsTimer) return;
+    const startedAt = Date.now();
+    playerAssetsTimer = window.setInterval(() => {
+      const pending = pendingResultShow;
+      if (!pending || pending.epoch !== navigationEpoch) {
+        pendingResultShow = null;
+        window.clearInterval(playerAssetsTimer);
+        playerAssetsTimer = 0;
+        return;
+      }
+      const ready = playerAssetsReady();
+      const timedOut = Date.now() - startedAt > 12000;
+      if (!ready && !timedOut) return;
+      window.clearInterval(playerAssetsTimer);
+      playerAssetsTimer = 0;
+      pendingResultShow = null;
+      if (!ready) {
+        cancelLoading();
+        setStatus("播放器资源加载失败，请刷新页面。", "error");
+        return;
+      }
+      renderResultNow(pending.data, pending.options);
+    }, 50);
+  }
+
+  function renderResultNow(data, options = {}) {
+    const previousView = currentView;
+    const previousHistory = normalizeHistoryState(history.state);
     clearStallTimer();
     devlogSelection(data);
     const baseTitle = cleanBaseTitle(data.baseTitle || currentMedia?.baseTitle || data.title, data.episodeName);
@@ -1681,9 +1997,9 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     });
 
     const wasFullscreenWeb = Boolean(art?.fullscreenWeb);
-    result.hidden = false;
-    syncHomeStageVisibility();
     destroyPlayer();
+    setActiveView("player");
+    if (resultBackSearchBtn) resultBackSearchBtn.hidden = true;
 
     if (!window.Artplayer || !window.artplayerPluginDanmuku) {
       setStatus("播放器资源加载失败，请刷新页面。", "error");
@@ -1709,6 +2025,25 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       platformId: catalogPlayback ? (currentMedia?.platformId || "") : "",
       episodes: Array.isArray(data.episodes) ? data.episodes : (catalogPlayback ? (currentMedia?.episodes || []) : []),
     };
+
+    // 只有从视频网站搜索结果页进入播放器时才建立可返回的结果页历史栈；
+    // 切集/自动下一集仍停留在同一个播放器条目，只更新 URL，不新增返回层级。
+    let playerHistoryState = null;
+    let replacePlayerHistory = false;
+    if (options.replaceHistory && previousHistory?.view === "player") {
+      playerHistoryState = { ...previousHistory, sourceUrl: currentMedia.sourceUrl };
+      replacePlayerHistory = true;
+    } else if (previousView === "site") {
+      playerHistoryState = { view: "player", sourceUrl: currentMedia.sourceUrl, from: "site" };
+    } else if (previousView === "player" && previousHistory?.view === "player") {
+      playerHistoryState = { ...previousHistory, sourceUrl: currentMedia.sourceUrl };
+      replacePlayerHistory = true;
+    }
+    if (playerHistoryState) {
+      writeHistory(playerHistoryState, { replace: replacePlayerHistory });
+    }
+    const returnFrom = playerHistoryState?.from || (previousHistory?.view === "player" ? previousHistory.from : "");
+    if (resultBackSearchBtn) resultBackSearchBtn.hidden = returnFrom !== "site";
 
     // 标题和封面不阻塞起播：事件流里的 meta 事件可能晚于第一条线路，到达后再补。
     const applyMeta = (meta) => {
@@ -1809,10 +2144,12 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       autoSize: false,
       theme: accentTheme,
       customType: {
-        m3u8: (video, url, artInstance) =>
-          playM3u8(video, url, artInstance, (reason, evidence) => failPlayback(true, reason, evidence), () => {
+        m3u8: (video, url, artInstance) => {
+          const line = data.session?.book.lines.find((item) => item.playUrl === url) || data.line;
+          playM3u8(video, url, artInstance, line, (reason, evidence) => failPlayback(true, reason, evidence), () => {
             sourceAttached = true;
-          }),
+          });
+        },
       },
       plugins: [
         window.artplayerPluginDanmuku({
@@ -1828,18 +2165,40 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
         }),
       ],
     });
+    applyInlineVideoAttrs(art?.video);
 
-    // 播放卡顿看门狗：每 tickMs 采样一次，判定全部交给 stall-monitor，这里只负责采样和执行动作。
-    //
-    //   起播失败（10 秒没数据）、硬卡死（播放中断流 5 秒）、慢性卡顿（60 秒内卡 3 次或占比 ≥15%）才会换线；
-    //   断流 3 秒时先自救一次（降一档清晰度并让 HLS 重新拉分片），不直接换线；
-    //   暂停、拖动进度条、断网都不算线路卡顿；换线后 30 秒内不因慢性卡顿再换，避免来回切。
-    //
-    // 不监听 waiting 事件：真实卡顿时它会高频重复派发，事件驱动要么漏判要么反复重置计时。
-    const monitor = isMobilePlayback()
-      ? createStallMonitor({ startupTimeoutMs: 45000, startupMaxMs: 180000, hardStallMs: 12000 })
-      : createStallMonitor();
+    // 欧乐有同源备用中转，使用常规起播和断流窗口。
+    const hasMediaRelay = data.type === "m3u8" && data.provider === "olevod";
+    const monitor = createStallMonitor({ mobile: isMobilePlayback(), hasMediaRelay });
     const activeArt = art;
+    activeArt.tryNativeRelay = (video, reason) => {
+      const relay = activeArt.nativeRelay;
+      if (!relay || relay.usingHk || art !== activeArt || switchingLine || playbackFailed) return false;
+      if (video.src !== relay.primary) return false;
+      const fromHost = hostOf(relay.primary);
+      const next = activeArt.mediaRoute?.advance();
+      const target = next ? `${cloudflareMediaUrl(relay.original, next)}&proxy=1` : relay.fallback;
+      relay.retried = true;
+      relay.usingHk = !next;
+      relay.primary = target;
+      relay.cancel?.();
+      const continueAt = video.currentTime || relay.continueAt || 0;
+      relay.continueAt = continueAt;
+      try {
+        relay.cancel = retryNativeRelay(video, target, () => {
+          if (art === activeArt) setStatus("已切换中转，请点击播放继续。", "");
+        }, continueAt);
+      } catch {
+        return false;
+      }
+      resumeWatchdog();
+      setStatus(next ? "正在切换到更快的缓存线路…" : "正在切换到本站中转…", "loading");
+      reportPlayback("playback.recover", {
+        provider: data.provider, episode: data.episodeName || "", reason, continueAt,
+        fromHost, toHost: hostOf(target),
+      });
+      return true;
+    };
     const stopWatchdog = () => {
       if (stallTimer) {
         window.clearInterval(stallTimer);
@@ -1884,6 +2243,11 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
           ...(Number.isFinite(decision.idleMs) ? { idleMs: decision.idleMs } : {}),
           loaded: Math.round((activeArt.loadCounter || 0) + bufferedEnd(current) * 10),
         });
+        if (activeArt.tryNativeRelay(current, decision.reason)) return;
+        if (activeArt.retryHlsRoute?.(decision.reason)) {
+          resumeWatchdog();
+          return;
+        }
         stopWatchdog();
         failPlayback(true, decision.reason);
       }, monitor.tickMs);
@@ -1933,6 +2297,8 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     art.on("destroy", () => {
       if (data.session?.onLine === onLateLine) data.session.onLine = null;
       stopWatchdog();
+      activeArt.nativeRelay?.cancel?.();
+      activeArt.mediaRoute?.cancel();
       activeArt.hls?.destroy();
     });
 
@@ -1977,7 +2343,9 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       setStatus("弹幕加载失败，播放不受影响。", "error");
     });
     art.on("video:error", () => {
+      if (art !== activeArt) return;
       const currentVideo = activeArt?.video || player.querySelector("video");
+      if (currentVideo && activeArt.tryNativeRelay(currentVideo, "video-error")) return;
       reportPlayback("playback.video_error", {
         pageHost: hostOf(data.sourceUrl),
         playHost: data.line?.host || hostOf(data.playUrl),
@@ -2155,11 +2523,13 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     }
     const msg = `正在解析${episode.name || "该集"}…`;
     // 解析进度由 loading 遮罩层承载，状态栏只负责清空旧提示
+    const loadingId = beginLoading(msg);
+    const requestEpoch = navigationEpoch;
     setStatus("", "");
-    setLoading(true, msg);
 
     try {
       const data = await resolveLines(pageUrl);
+      if (requestEpoch !== navigationEpoch) return;
       const base = cleanBaseTitle(currentMedia?.baseTitle || currentMedia?.title, episode.name);
       showResult({
         ...data,
@@ -2170,12 +2540,13 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
         episodes: currentMedia?.episodes,
       });
     } catch (err) {
+      if (requestEpoch !== navigationEpoch) return;
       if (art?.fullscreenWeb) {
         art.fullscreenWeb = false;
       }
       setStatus(err instanceof Error ? err.message : "解析失败，请稍后重试。", "error");
     } finally {
-      setLoading(false);
+      endLoading(loadingId);
     }
   }
 
@@ -2220,14 +2591,148 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
   }
 
   /* =========================================================================
-     3. 播放历史渲染与恢复
+     3. 视图切换、网站搜索缓存与播放历史渲染
      ========================================================================= */
-  function syncHomeStageVisibility() {
-    if (!homeStage) return;
-    const showingSearch = Boolean(searchSection && !searchSection.hidden);
-    const showingPlayer = Boolean(result && !result.hidden);
-    homeStage.hidden = showingSearch || showingPlayer;
-    if (!homeStage.hidden) renderHomeRecent();
+  function readSessionCache(key) {
+    try {
+      const raw = sessionStorage.getItem(key);
+      if (!raw) return null;
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  function writeSessionCache(key, value) {
+    try {
+      if (value == null) sessionStorage.removeItem(key);
+      else sessionStorage.setItem(key, JSON.stringify(value));
+    } catch {}
+  }
+
+  function normalizeSiteSearchEntry(raw) {
+    if (!raw || typeof raw !== "object" || typeof raw.keyword !== "string" || !Array.isArray(raw.sites)) {
+      return null;
+    }
+    const activeIndex = Number.isInteger(raw.activeIndex) ? raw.activeIndex : 0;
+    const maxIndex = Math.max(raw.sites.length - 1, 0);
+    return {
+      keyword: raw.keyword,
+      sites: raw.sites,
+      activeIndex: Math.min(Math.max(activeIndex, 0), maxIndex),
+      scrollY: Number.isFinite(raw.scrollY) ? Math.max(0, raw.scrollY) : 0,
+      updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now(),
+    };
+  }
+
+  function loadSiteSearchCaches() {
+    const list = readSessionCache(SITE_SEARCH_CACHE_KEY);
+    if (!Array.isArray(list)) return;
+    for (const raw of list) {
+      const entry = normalizeSiteSearchEntry(raw);
+      if (entry) siteSearchCaches.set(entry.keyword, entry);
+    }
+  }
+
+  function persistSiteSearchCaches() {
+    const entries = [...siteSearchCaches.values()]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, SITE_SEARCH_CACHE_LIMIT);
+    siteSearchCaches.clear();
+    for (const entry of entries) siteSearchCaches.set(entry.keyword, entry);
+    writeSessionCache(SITE_SEARCH_CACHE_KEY, entries);
+  }
+
+  function getSiteSearchCache(keyword) {
+    return siteSearchCaches.get(String(keyword || "")) || null;
+  }
+
+  function saveSiteSearchCache(raw) {
+    const entry = normalizeSiteSearchEntry(raw);
+    if (!entry) return null;
+    siteSearchCaches.set(entry.keyword, entry);
+    persistSiteSearchCaches();
+    return entry;
+  }
+
+  function updateSiteSearchCache(keyword, patch) {
+    const existing = getSiteSearchCache(keyword);
+    if (!existing) return null;
+    return saveSiteSearchCache({ ...existing, ...patch, keyword: existing.keyword, updatedAt: Date.now() });
+  }
+
+  function persistActiveSiteSearchView() {
+    if (!activeSiteSearchKeyword) return;
+    updateSiteSearchCache(activeSiteSearchKeyword, { scrollY: window.scrollY || 0 });
+  }
+
+  function historyUrlForState(state) {
+    const path = window.location.pathname || "/";
+    if (state?.view === "player" && state.sourceUrl) {
+      return `${path}?url=${encodeURIComponent(state.sourceUrl)}`;
+    }
+    if (state?.view === "site" && state.keyword) {
+      const params = new URLSearchParams();
+      params.set("q", state.keyword);
+      params.set("channel", "sites");
+      return `${path}?${params.toString()}`;
+    }
+    return path;
+  }
+
+  function writeHistory(state, { replace = false } = {}) {
+    try {
+      const method = replace ? "replaceState" : "pushState";
+      history[method](state, "", historyUrlForState(state));
+    } catch {}
+  }
+
+  function normalizeHistoryState(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    if (raw.view === "site" && typeof raw.keyword === "string") {
+      return { view: "site", keyword: raw.keyword, fromApp: Boolean(raw.fromApp) };
+    }
+    if (raw.view === "player" && typeof raw.sourceUrl === "string") {
+      return { view: "player", sourceUrl: raw.sourceUrl, from: raw.from === "site" ? "site" : "" };
+    }
+    if (raw.view === "home") return { view: "home" };
+    return null;
+  }
+
+  function stateFromLocation() {
+    const params = new URLSearchParams(window.location.search);
+    const keyword = params.get("q") || "";
+    if (keyword && params.get("channel") === "sites") {
+      return { view: "site", keyword, fromApp: false };
+    }
+    const pageUrl = params.get("url") || "";
+    if (pageUrl && isVideoPageUrl(pageUrl)) return { view: "player", sourceUrl: pageUrl, from: "" };
+    if (pageUrl) return { view: "home", legacyKeyword: pageUrl };
+    return { view: "home" };
+  }
+
+  function setActiveView(view) {
+    if (currentView === "player" && view !== "player") {
+      saveCurrentProgress();
+      try {
+        if (art && art.video && !art.video.paused) art.pause?.();
+      } catch {}
+      destroyPlayer();
+    }
+    const changed = currentView !== view;
+    currentView = view;
+    navigationEpoch += 1;
+    cancelLoading();
+    if (homeStage) homeStage.hidden = view !== "home";
+    if (searchSection) searchSection.hidden = view !== "api";
+    if (siteSearchPage) siteSearchPage.hidden = view !== "site";
+    if (result) result.hidden = view !== "player";
+    if (view === "home") renderHomeRecent();
+    if (view !== "player") {
+      document.title = "videoshow · 视频解析";
+      if (resultBackSearchBtn) resultBackSearchBtn.hidden = true;
+    }
+    return changed;
   }
 
   function renderHomeRecent() {
@@ -2336,6 +2841,15 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     return /^https?:\/\//i.test(str.trim());
   }
 
+  // ?url= 既承载视频页面链接，也可能是旧前端原生 GET 提交带进来的搜索关键词；
+  // 只有看起来像域名/URL 的值才按播放页解析，其余交给搜索恢复。
+  function isVideoPageUrl(value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    if (!text || /\s/.test(text)) return false;
+    if (/^https?:\/\//i.test(text)) return true;
+    return /^(?:[\w-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#].*)?$/i.test(text);
+  }
+
   async function search(keyword) {
     const response = await fetch(`/api/search?kw=${encodeURIComponent(keyword)}`, {
       headers: { accept: "application/json" },
@@ -2406,14 +2920,20 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     };
   }
 
-  function closeSiteSearch() {
-    if (siteSearchModal) siteSearchModal.hidden = true;
-  }
-
   function renderSiteResults(site) {
     if (!siteSearchList) return;
     siteSearchList.replaceChildren();
-    for (const item of site?.items || []) {
+    const items = Array.isArray(site?.items) ? site.items : [];
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "site-search-empty";
+      empty.textContent = site?.name
+        ? `《${site.name}》暂无匹配结果，可切换其他站点查看。`
+        : "该站点暂无匹配结果。";
+      siteSearchList.append(empty);
+      return;
+    }
+    for (const item of items) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "site-result";
@@ -2434,11 +2954,112 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     }
   }
 
+  function selectSiteSearchTab(index) {
+    const entry = getSiteSearchCache(activeSiteSearchKeyword);
+    const sites = Array.isArray(entry?.sites) ? entry.sites : [];
+    const safeIndex = Math.min(Math.max(index, 0), Math.max(sites.length - 1, 0));
+    updateSiteSearchCache(activeSiteSearchKeyword, { activeIndex: safeIndex, scrollY: window.scrollY || 0 });
+    for (const [tabIndex, node] of Array.from(siteSearchTabs?.querySelectorAll(".site-tab") || []).entries()) {
+      node.classList.toggle("is-active", tabIndex === safeIndex);
+      node.setAttribute("aria-pressed", String(tabIndex === safeIndex));
+    }
+    if (sites[safeIndex]) renderSiteResults(sites[safeIndex]);
+  }
+
+  function showSiteSearchPage(cache, { restoreScroll = false } = {}) {
+    if (!siteSearchPage || !siteSearchTabs || !siteSearchList) return;
+    const entry = normalizeSiteSearchEntry(cache);
+    if (!entry) return;
+    activeSiteSearchKeyword = entry.keyword;
+    siteSearchCaches.set(entry.keyword, entry);
+    reflectSearchChannel("sites");
+    if (entry.keyword) {
+      input.value = entry.keyword;
+      if (clearInputBtn) clearInputBtn.hidden = false;
+    }
+
+    const total = entry.sites.reduce(
+      (sum, site) => sum + (Array.isArray(site?.items) ? site.items.length : 0),
+      0,
+    );
+    if (siteSearchHeading) {
+      siteSearchHeading.textContent = entry.keyword
+        ? `《${entry.keyword}》的视频网站搜索结果`
+        : "视频网站搜索结果";
+    }
+    if (siteSearchSummary) {
+      siteSearchSummary.textContent = entry.sites.length
+        ? `共 ${entry.sites.length} 个站点 · ${total} 条结果`
+        : "未找到相关资源";
+    }
+
+    siteSearchTabs.replaceChildren();
+    if (!entry.sites.length) {
+      siteSearchTabs.hidden = true;
+      siteSearchList.replaceChildren();
+      const empty = document.createElement("div");
+      empty.className = "site-search-empty";
+      empty.textContent = "未找到相关视频网站结果，请换个关键词再试。";
+      siteSearchList.append(empty);
+    } else {
+      siteSearchTabs.hidden = false;
+      entry.sites.forEach((site, index) => {
+        const tab = document.createElement("button");
+        tab.type = "button";
+        tab.className = `site-tab${index === entry.activeIndex ? " is-active" : ""}`;
+        tab.setAttribute("aria-pressed", String(index === entry.activeIndex));
+        tab.textContent = site.name || "未命名站点";
+        tab.addEventListener("click", () => selectSiteSearchTab(index));
+        siteSearchTabs.append(tab);
+      });
+      renderSiteResults(entry.sites[entry.activeIndex]);
+    }
+
+    setActiveView("site");
+    if (restoreScroll) {
+      const top = Math.max(0, Number(entry.scrollY) || 0);
+      requestAnimationFrame(() => window.scrollTo({ top, behavior: "auto" }));
+    } else {
+      siteSearchPage.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
+    }
+  }
+
+  function restoreViewFromHistory(rawState) {
+    const state = normalizeHistoryState(rawState) || { view: "home" };
+    if (state.view === "site") {
+      const cache = getSiteSearchCache(state.keyword);
+      if (cache) {
+        showSiteSearchPage(cache, { restoreScroll: true });
+        setStatus("已返回缓存的视频网站搜索结果。", "");
+      } else {
+        input.value = state.keyword;
+        if (clearInputBtn) clearInputBtn.hidden = false;
+        reflectSearchChannel("sites");
+        runSiteSearch(state.keyword, { replaceHistory: true });
+      }
+      return;
+    }
+    if (state.view === "player") {
+      if (state.sourceUrl) {
+        parseVideoUrl(state.sourceUrl, { replaceHistory: true });
+      } else {
+        setActiveView("home");
+      }
+      return;
+    }
+    setActiveView("home");
+    setStatus("", "");
+  }
+
   async function playSiteItem(item) {
     const episodes = Array.isArray(item?.episodes) ? item.episodes : [];
     const pageUrl = episodes[0]?.pageUrl || item?.pageUrl;
     if (!pageUrl) return;
-    closeSiteSearch();
+    const msg = "正在解析视频链接，请稍候…";
+    const loadingId = beginLoading(msg);
+    const requestEpoch = navigationEpoch;
+    persistActiveSiteSearchView();
+    setStatus("");
     input.value = pageUrl;
     if (clearInputBtn) clearInputBtn.hidden = false;
     currentMedia = {
@@ -2453,12 +3074,9 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       platformId: "",
       episodes,
     };
-    const msg = "正在解析视频链接，请稍候…";
-    setLoading(true, msg);
-    setStatus("", "");
-    searchSection.hidden = true;
     try {
       const data = await withEpisodes(pageUrl, resolveLines(pageUrl), episodes);
+      if (requestEpoch !== navigationEpoch) return;
       const episodeIndex = data.episodeIndex || 0;
       showResult({
         ...data,
@@ -2470,30 +3088,11 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
         episodes: data.episodes,
       });
     } catch (err) {
+      if (requestEpoch !== navigationEpoch) return;
       setStatus(err instanceof Error ? err.message : "解析失败，请稍后重试。", "error");
     } finally {
-      setLoading(false);
+      endLoading(loadingId);
     }
-  }
-
-  function openSiteSearch(sites) {
-    if (!siteSearchModal || !siteSearchTabs || !sites.length) return;
-    siteSearchTabs.replaceChildren();
-    sites.forEach((site, index) => {
-      const tab = document.createElement("button");
-      tab.type = "button";
-      tab.className = `site-tab${index === 0 ? " is-active" : ""}`;
-      tab.textContent = site.name;
-      tab.addEventListener("click", () => {
-        for (const node of siteSearchTabs.querySelectorAll(".site-tab")) {
-          node.classList.toggle("is-active", node === tab);
-        }
-        renderSiteResults(site);
-      });
-      siteSearchTabs.append(tab);
-    });
-    renderSiteResults(sites[0]);
-    siteSearchModal.hidden = false;
   }
 
   async function loadTitle(cat, id) {
@@ -2525,10 +3124,12 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
 
   async function openTitle(item, episodeIndex) {
     const msg = `正在读取《${item.title || "该剧"}》的播放平台…`;
+    const loadingId = beginLoading(msg);
+    const requestEpoch = navigationEpoch;
     setStatus("", "");
-    setLoading(true, msg);
     try {
       const detail = await loadTitle(item.cat, item.id);
+      if (requestEpoch !== navigationEpoch) return;
       const platform = preferredPlatform(detail?.platforms);
       if (!platform) {
         setStatus("这部剧暂时没有可用的平台页面。", "error");
@@ -2553,9 +3154,10 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       };
       await selectEpisode(episodes[targetIndex], targetIndex);
     } catch (err) {
+      if (requestEpoch !== navigationEpoch) return;
       setStatus(err instanceof Error ? err.message : "剧目信息加载失败", "error");
     } finally {
-      setLoading(false);
+      endLoading(loadingId);
     }
   }
 
@@ -2563,14 +3165,13 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     searchGrid.innerHTML = "";
     if (!items.length) {
       searchCount.textContent = "未找到相关影视资源";
-      searchSection.hidden = false;
-      syncHomeStageVisibility();
+      setActiveView("api");
+      searchSection.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
       return;
     }
 
     searchCount.textContent = `找到 ${items.length} 部相关作品`;
-    searchSection.hidden = false;
-    syncHomeStageVisibility();
+    setActiveView("api");
 
     items.forEach((item) => {
       const card = document.createElement("div");
@@ -2597,24 +3198,85 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
       searchGrid.appendChild(card);
     });
 
-    searchSection.scrollIntoView({ behavior: "smooth", block: "start" });
+    searchSection.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
   }
 
-  async function parseVideoUrl(pageUrl) {
-    const msg = "正在解析视频链接，请稍候…";
+  async function runSiteSearch(keyword, options = {}) {
+    const previousView = currentView;
+    const msg = `正在通过视频网站搜索《${keyword}》，请稍候…`;
+    const loadingId = beginLoading(msg);
+    const requestEpoch = navigationEpoch;
     setStatus("", "");
-    setLoading(true, msg);
-    searchSection.hidden = true;
+    try {
+      const [sites, olevodAllowed] = await Promise.all([searchSites(keyword), isOlevodAccessAllowed()]);
+      if (requestEpoch !== navigationEpoch) return;
+      const visibleSites = filterSiteSearchSites(sites, olevodAllowed);
+      const entry = saveSiteSearchCache({ keyword, sites: visibleSites, activeIndex: 0, scrollY: 0 });
+      if (!entry) return;
+      showSiteSearchPage(entry, { restoreScroll: false });
+      const replace = options.replaceHistory === true || previousView === "site";
+      const prevHistory = normalizeHistoryState(history.state);
+      const fromApp = replace ? Boolean(prevHistory?.fromApp) : true;
+      writeHistory({ view: "site", keyword, fromApp }, { replace });
+      if (visibleSites.length) setStatus("视频网站搜索完成，请选择结果。", "");
+      else setStatus("视频网站未找到相关资源。", "");
+    } catch (err) {
+      if (requestEpoch !== navigationEpoch) return;
+      setStatus(
+        err instanceof Error ? err.message : "视频网站搜索失败，请稍后重试。",
+        "error",
+      );
+    } finally {
+      endLoading(loadingId);
+    }
+  }
+
+  async function runApiSearch(keyword) {
+    const msg = `正在通过 API 渠道搜索《${keyword}》，请稍候…`;
+    const loadingId = beginLoading(msg);
+    const requestEpoch = navigationEpoch;
+    setStatus("", "");
+    try {
+      const items = await search(keyword);
+      if (requestEpoch !== navigationEpoch) return;
+      const state = normalizeHistoryState(history.state);
+      if (state?.view === "site" || state?.view === "player") {
+        writeHistory({ view: "home" }, { replace: true });
+      }
+      renderSearchResults(items);
+      if (items.length) {
+        setStatus("搜索完成，请选择剧目观看。", "");
+      } else {
+        setStatus("API 渠道未找到相关作品，可切换到“视频网站”再试。", "");
+      }
+    } catch (err) {
+      if (requestEpoch !== navigationEpoch) return;
+      setStatus(
+        err instanceof Error ? err.message : "API 渠道搜索失败，请稍后重试。",
+        "error",
+      );
+    } finally {
+      endLoading(loadingId);
+    }
+  }
+
+  async function parseVideoUrl(pageUrl, options = {}) {
+    const msg = "正在解析视频链接，请稍候…";
+    const loadingId = beginLoading(msg);
+    const requestEpoch = navigationEpoch;
+    setStatus("", "");
     try {
       const data = await withEpisodes(pageUrl, resolveLines(pageUrl));
-      showResult(data);
+      if (requestEpoch !== navigationEpoch) return;
+      showResult(data, { replaceHistory: options.replaceHistory === true });
     } catch (err) {
+      if (requestEpoch !== navigationEpoch) return;
       setStatus(
         err instanceof Error ? err.message : "解析失败，请稍后重试。",
         "error",
       );
     } finally {
-      setLoading(false);
+      endLoading(loadingId);
     }
   }
 
@@ -2623,6 +3285,8 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
      ========================================================================= */
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (submit.disabled) return;
+    clearSubmitPreview();
     const query = input.value.trim();
 
     if (!query) {
@@ -2633,58 +3297,39 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
 
     SearchHistory.save(query);
     if (searchHistory) searchHistory.hidden = true;
+    const channel = searchChannelSelect?.value === "api" ? "api" : "sites";
     if (isUrl(query)) {
       // 轨道 A：直接 URL 单集解析
       await parseVideoUrl(query);
+    } else if (channel === "sites") {
+      // 轨道 B：视频网站分组搜索，结果进入可返回的页面视图
+      await runSiteSearch(query);
     } else {
-      // 轨道 B：按搜索渠道二选一
-      const channel = searchChannelSelect?.value === "api" ? "api" : "sites";
-      searchSection.hidden = true;
-      searchGrid.innerHTML = "";
-
-      if (channel === "sites") {
-        const msg = `正在通过视频网站搜索《${query}》，请稍候…`;
-        setStatus("", "");
-        setLoading(true, msg);
-        try {
-          const sites = await searchSites(query);
-          if (sites.length) {
-            openSiteSearch(sites);
-            setStatus("视频网站搜索完成，请选择结果。", "");
-          } else {
-            setStatus("视频网站未找到相关资源。", "");
-          }
-        } catch (err) {
-          setStatus(
-            err instanceof Error ? err.message : "视频网站搜索失败，请稍后重试。",
-            "error",
-          );
-        } finally {
-          setLoading(false);
-        }
-        return;
-      }
-
-      const msg = `正在通过 API 渠道搜索《${query}》，请稍候…`;
-      setStatus("", "");
-      setLoading(true, msg);
-      try {
-        const items = await search(query);
-        renderSearchResults(items);
-        if (items.length) {
-          setStatus("搜索完成，请选择剧目观看。", "");
-        } else {
-          setStatus("API 渠道未找到相关作品，可切换到“视频网站”再试。", "");
-        }
-      } catch (err) {
-        setStatus(
-          err instanceof Error ? err.message : "API 渠道搜索失败，请稍后重试。",
-          "error",
-        );
-      } finally {
-        setLoading(false);
-      }
+      // 轨道 C：API 渠道聚合搜索
+      await runApiSearch(query);
     }
+  });
+
+  // 按钮使用 type="button"：即使 JS 尚未就绪，也不会触发原生 GET 把关键词写进 ?url=。
+  submit.addEventListener("click", (event) => {
+    event.preventDefault();
+    form.requestSubmit();
+  });
+  submit.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    previewSubmitLoading();
+  });
+  window.addEventListener("pointerup", () => {
+    if (!submitPreviewActive) return;
+    if (submitPreviewTimer) window.clearTimeout(submitPreviewTimer);
+    submitPreviewTimer = window.setTimeout(cancelSubmitPreview, 700);
+  });
+  window.addEventListener("pointercancel", cancelSubmitPreview);
+
+  input.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    event.preventDefault();
+    form.requestSubmit();
   });
 
   // 输入框清空按钮控制
@@ -2740,9 +3385,26 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     });
   }
 
-  closeSiteSearchBtn?.addEventListener("click", closeSiteSearch);
-  siteSearchModal?.addEventListener("click", (event) => {
-    if (event.target === siteSearchModal) closeSiteSearch();
+  closeSiteSearchBtn?.addEventListener("click", () => {
+    const state = normalizeHistoryState(history.state);
+    if (state?.view === "site" && state.fromApp) {
+      history.back();
+      return;
+    }
+    setActiveView("home");
+    writeHistory({ view: "home" }, { replace: true });
+    setStatus("", "");
+  });
+
+  resultBackSearchBtn?.addEventListener("click", () => {
+    const state = normalizeHistoryState(history.state);
+    if (state?.view === "player" && state.from === "site") {
+      history.back();
+    }
+  });
+
+  window.addEventListener("popstate", (event) => {
+    restoreViewFromHistory(event.state);
   });
 
   if (clearHistoryBtn) {
@@ -2791,19 +3453,67 @@ window.renderArtDanmaku = function renderArtDanmaku(item) {
     if (document.visibilityState === "hidden") saveCurrentProgress();
   });
 
-  const initialUrl = new URLSearchParams(window.location.search).get("url");
-  if (initialUrl) {
-    input.value = initialUrl;
+  loadSiteSearchCaches();
+  const locationState = stateFromLocation();
+  const existingHistory = normalizeHistoryState(history.state);
+  if (locationState.view === "site") {
+    const initialState = existingHistory?.view === "site" && existingHistory.keyword === locationState.keyword
+      ? existingHistory
+      : { ...locationState, fromApp: false };
+    try {
+      history.replaceState(initialState, "", window.location.href);
+    } catch {}
+    currentView = "site";
+    input.value = locationState.keyword;
     if (clearInputBtn) clearInputBtn.hidden = false;
-    form.requestSubmit();
+    const cached = getSiteSearchCache(locationState.keyword);
+    if (cached) {
+      showSiteSearchPage(cached, { restoreScroll: true });
+      setStatus("已恢复缓存的视频网站搜索结果。", "");
+    } else {
+      reflectSearchChannel("sites");
+      runSiteSearch(locationState.keyword, { replaceHistory: true });
+    }
+  } else if (locationState.view === "player") {
+    const keepPlayerHistory = existingHistory?.view === "player" && existingHistory.sourceUrl === locationState.sourceUrl;
+    currentView = keepPlayerHistory ? "player" : "home";
+    try {
+      history.replaceState(keepPlayerHistory ? existingHistory : { view: "home" }, "", window.location.href);
+    } catch {}
+    input.value = locationState.sourceUrl;
+    if (clearInputBtn) clearInputBtn.hidden = false;
+    parseVideoUrl(locationState.sourceUrl);
   } else {
-    const activeId = ActivePlayback.getId();
-    const activeRecord = activeId ? HistoryStore.get(activeId) : null;
-    if (activeRecord) {
-      resumePlaybackItem(activeRecord);
+    const legacyKeyword = locationState.legacyKeyword || "";
+    if (legacyKeyword) {
+      // 旧版在脚本就绪前原生提交会把关键词写成 ?url=关键词，这里收拢为正常搜索。
+      try {
+        history.replaceState({ view: "home" }, "", window.location.pathname);
+      } catch {}
+      currentView = "home";
+      input.value = legacyKeyword;
+      if (clearInputBtn) clearInputBtn.hidden = false;
+      SearchHistory.save(legacyKeyword);
+      if (searchChannelSelect?.value === "api") {
+        runApiSearch(legacyKeyword);
+      } else {
+        reflectSearchChannel("sites");
+        runSiteSearch(legacyKeyword);
+      }
+    } else {
+      try {
+        history.replaceState({ view: "home" }, "", window.location.href);
+      } catch {}
+      currentView = "home";
+      const activeId = ActivePlayback.getId();
+      const activeRecord = activeId ? HistoryStore.get(activeId) : null;
+      if (activeRecord) {
+        resumePlaybackItem(activeRecord);
+      } else {
+        setActiveView("home");
+      }
     }
   }
-  syncHomeStageVisibility();
 
   // 返回顶部浮动按钮逻辑
   const backToTopBtn = document.querySelector("#back-to-top");

@@ -8,10 +8,11 @@
   <title>videoshow · 视频解析</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23e0a33a'/%3E%3Cpath d='M12 9v14l11-7z' fill='%2312110f'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/styles.css">
+  <!-- 先初始化应用脚本，避免 620KB 的 hls.js 阻塞搜索按钮事件绑定；播放器库随后并行加载，播放前会等待就绪。 -->
+  <script type="module" src="/app.js"></script>
   <script defer src="/vendor/hls.min.js"></script>
   <script defer src="/vendor/artplayer.js"></script>
   <script defer src="/vendor/artplayer-plugin-danmuku.js?v=20261018"></script>
-  <script type="module" src="/app.js"></script>
 </head>
 <body>
   <div class="shell">
@@ -53,7 +54,7 @@
                 <circle cx="11" cy="11" r="7.5"/>
                 <path d="m20 20-3.8-3.8"/>
               </svg>
-              <input id="url-input" name="url" type="text" autocomplete="off" spellcheck="false" placeholder="输入剧名，或粘贴视频页面链接" required>
+              <input id="url-input" type="text" autocomplete="off" spellcheck="false" placeholder="输入剧名，或粘贴视频页面链接">
               <button id="clear-input-button" type="button" class="clear-button" hidden aria-label="清空输入">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
                   <path d="M18 6 6 18M6 6l12 12"/>
@@ -68,7 +69,7 @@
               <button type="button" class="channel-option" data-channel="api" aria-pressed="false" title="使用聚合接口检索">API 渠道</button>
               <button type="button" class="channel-option is-active" data-channel="sites" aria-pressed="true" title="分别访问各视频网站搜索">视频网站</button>
             </div>
-            <button id="submit-button" type="submit">搜索 / 解析</button>
+            <button id="submit-button" type="button">搜索 / 解析</button>
           </div>
           <div id="search-history" class="search-history" hidden>
             <div class="search-history-head">
@@ -135,6 +136,20 @@
         <div id="search-grid" class="search-grid"></div>
       </section>
 
+      <section id="site-search-page" class="site-search-page" hidden aria-label="视频网站搜索结果">
+        <div class="section-header">
+          <div class="section-heading-group">
+            <h2 id="site-search-heading" class="section-title">视频网站搜索结果</h2>
+            <span id="site-search-summary" class="section-sub"></span>
+          </div>
+          <button id="close-site-search" type="button" class="ghost-button mini-button">返回</button>
+        </div>
+        <div class="site-search-panel">
+          <div id="site-search-tabs" class="site-tabs"></div>
+          <div id="site-search-list" class="site-search-list"></div>
+        </div>
+      </section>
+
       <section id="result" class="result" hidden>
         <div class="result-stage">
           <div class="result-main">
@@ -149,6 +164,7 @@
                 <h2 id="video-title">视频</h2>
               </div>
               <div class="result-actions">
+                <button id="result-back-search" type="button" class="ghost-button mini-button" hidden>返回搜索结果</button>
                 <span id="expiry" class="expiry"></span>
               </div>
             </div>
@@ -199,21 +215,6 @@
           </div>
         </div>
         <div id="history-list" class="history-list"></div>
-      </div>
-    </div>
-
-    <div id="site-search-modal" class="modal-backdrop" hidden>
-      <div class="modal-pane modal-pane-wide" role="dialog" aria-modal="true" aria-labelledby="site-search-title">
-        <div class="modal-header">
-          <h3 id="site-search-title">视频网站搜索</h3>
-          <button id="close-site-search" type="button" class="close-button" aria-label="关闭">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
-              <path d="M18 6 6 18M6 6l12 12"/>
-            </svg>
-          </button>
-        </div>
-        <div id="site-search-tabs" class="site-tabs"></div>
-        <div id="site-search-list" class="site-search-list"></div>
       </div>
     </div>
 
